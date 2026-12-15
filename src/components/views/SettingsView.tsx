@@ -64,16 +64,24 @@ interface SettingsViewProps {
   currentAdvocate?: Advocate;
   isSystemAdmin?: boolean;
   onOpenBackupModal?: () => void;
+  initialSubTab?: 'hub' | 'data-health';
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   currentAdvocate,
   isSystemAdmin,
   onOpenBackupModal,
+  initialSubTab = 'hub',
 }) => {
   const [activeTab, setActiveTab] = useState<
     'hub' | 'customization' | 'profile' | 'taxes' | 'users' | 'roles' | 'templates' | 'fee-notes' | 'integrations' | 'security' | 'data-health'
-  >('hub');
+  >(initialSubTab);
+
+  React.useEffect(() => {
+    if (initialSubTab && initialSubTab !== 'hub') {
+      setActiveTab(initialSubTab);
+    }
+  }, [initialSubTab]);
   const [customizationSubTab, setCustomizationSubTab] = useState<
     'pdf-templates' | 'transaction-series' | 'email-notifications'
   >('pdf-templates');
@@ -118,6 +126,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, []);
 
   const isDevAdmin = isSysAdminUser(currentAdvocate);
+  const canViewDataHealth =
+    isDevAdmin ||
+    Boolean(isSystemAdmin) ||
+    currentAdvocate?.role === 'Managing Advocate' ||
+    Boolean(currentAdvocate?.permissions?.canManageStaff);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -314,7 +327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           )}
 
-          {isDevAdmin && (
+          {canViewDataHealth && (
             <button
               type="button"
               id="btn-settings-header-data-health"
@@ -324,7 +337,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
                   : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
               }`}
-              title="Database & Storage Health Diagnostics (Developer Only)"
+              title="Database & Storage Health Diagnostics"
             >
               <Activity className="h-3.5 w-3.5 text-emerald-600" />
               <span>Data Health</span>
@@ -393,7 +406,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         Profile
                       </button>
                     </li>
-                    {isDevAdmin && (
+                    {canViewDataHealth && (
                       <li>
                         <button
                           type="button"
@@ -1626,13 +1639,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       )}
 
       {/* ============================================================ */}
-      {/* 8. DATABASE & STORAGE HEALTH CHECK (Developer Only) */}
+      {/* 8. DATABASE & STORAGE HEALTH CHECK */}
       {/* ============================================================ */}
-      {activeTab === 'data-health' && isDevAdmin && (
+      {activeTab === 'data-health' && canViewDataHealth && (
         <DataHealthCheck currentAdvocate={currentAdvocate} />
       )}
 
-      {activeTab === 'data-health' && !isDevAdmin && (
+      {activeTab === 'data-health' && !canViewDataHealth && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-6 text-center space-y-3">
           <div className="w-10 h-10 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
             <Lock className="w-5 h-5" />

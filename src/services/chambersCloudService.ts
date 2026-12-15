@@ -14,7 +14,7 @@
  */
 
 import { getSupabaseClient, isSupabaseConfigured } from '../utils/supabaseClient';
-import { getInMemoryAuthToken } from '../utils/authTokenMemory';
+import { getInMemoryAuthToken, setInMemoryAuthToken } from '../utils/authTokenMemory';
 import { canUserViewAll } from '../utils/visibilityRules';
 import {
   loadSavedMatters,
@@ -122,16 +122,16 @@ function sanitizeDate(dateStr: any): string | null {
 export function mapSupabaseMatterToClient(row: any): LegalMatter {
   return {
     id: String(row.id),
-    referenceNumber: row.reference_number || row.id,
+    referenceNumber: row.reference_number || row.referenceNumber || row.id,
     title: row.title || 'Untitled Matter',
-    clientName: row.client_name || '',
-    clientId: row.client_id || '',
-    practiceArea: row.practice_area || 'Civil Litigation',
-    courtRegistry: row.court_registry || undefined,
+    clientName: row.client_name || row.clientName || '',
+    clientId: row.client_id || row.clientId || '',
+    practiceArea: row.practice_area || row.matter_type || row.practiceArea || 'Civil Litigation',
+    courtRegistry: row.court_registry || row.court_station || undefined,
     courtCaseNumber: row.court_case_number || undefined,
     ctsFilingId: row.cts_filing_id || undefined,
     responsibleAdvocateId: row.responsible_advocate_id || '',
-    responsibleAdvocateName: row.responsible_advocate_name || '',
+    responsibleAdvocateName: row.responsible_advocate_name || row.responsible_advocate || '',
     status: row.status || 'Active - In Court',
     nextDeadlineDate: row.next_deadline_date || '',
     nextDeadlineDescription: row.next_deadline_description || '',
@@ -142,7 +142,7 @@ export function mapSupabaseMatterToClient(row: any): LegalMatter {
     feeNotes: row.fee_notes || '',
     billedKES: Number(row.billed_kes || 0),
     paidKES: Number(row.paid_kes || 0),
-    createdDate: row.created_date || new Date().toISOString(),
+    createdDate: row.created_date || row.date_opened || row.created_at || new Date().toISOString(),
     lodgedDate: row.lodged_date || undefined,
     description: row.description || '',
     priority: row.priority || 'Medium',
@@ -845,22 +845,64 @@ export class ChambersCloudService {
     }
   }
 
+  private static sessionWarmPromise: Promise<string | null> | null = null;
+
   private static async getBestAuthToken(): Promise<string | null> {
     const memoryToken = getInMemoryAuthToken();
     if (memoryToken) return memoryToken;
 
+    let supabaseAccessToken: string | null = null;
     const supabase = getSupabaseClient();
     if (supabase) {
       try {
         const { data } = await supabase.auth.getSession();
         if (data?.session?.access_token) {
-          return data.session.access_token;
+          supabaseAccessToken = data.session.access_token;
         }
       } catch {
         // Ignore session retrieval errors
       }
     }
-    return null;
+
+    // Attempt once per boot/refresh to warm the in-memory HMAC token from HTTP-only cookie or Supabase JWT
+    if (!this.isServerApiCoolingDown()) {
+      if (!this.sessionWarmPromise) {
+        this.sessionWarmPromise = (async () => {
+          try {
+            const headers: Record<string, string> = {};
+            if (supabaseAccessToken) {
+              headers.Authorization = `Bearer ${supabaseAccessToken}`;
+            }
+            const res = await fetch('/api/auth/session', {
+              credentials: 'same-origin',
+              headers,
+            });
+            if (res.status === 404) {
+              this.markServerApiUnavailable();
+              return null;
+            }
+            if (res.ok) {
+              const data = await res.json().catch(() => null);
+              if (data?.authenticated && typeof data?.token === 'string' && data.token.trim()) {
+                setInMemoryAuthToken(data.token);
+                return data.token.trim();
+              }
+            }
+          } catch {
+            // Ignore network error
+          } finally {
+            setTimeout(() => {
+              this.sessionWarmPromise = null;
+            }, 5000);
+          }
+          return null;
+        })();
+      }
+      const warmed = await this.sessionWarmPromise;
+      if (warmed) return warmed;
+    }
+
+    return supabaseAccessToken;
   }
 
   private static async fetchAllSupabaseRows(
@@ -941,6 +983,111 @@ export class ChambersCloudService {
     }
   }
 
+  private static async fetchFeeNotesFromServer(): Promise<FeeNote[] | null> {
+    if (this.isServerApiCoolingDown()) return null;
+    const token = await this.getBestAuthToken();
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch('/api/chambers/fee-notes', {
+        credentials: 'same-origin',
+        headers,
+      });
+      if (res.status === 404) {
+        this.markServerApiUnavailable();
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.feeNotes)) {
+        this.resetServerApiCooldown();
+        return data.feeNotes as FeeNote[];
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static async fetchPaymentsFromServer(): Promise<PaymentRecord[] | null> {
+    if (this.isServerApiCoolingDown()) return null;
+    const token = await this.getBestAuthToken();
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch('/api/chambers/payments', {
+        credentials: 'same-origin',
+        headers,
+      });
+      if (res.status === 404) {
+        this.markServerApiUnavailable();
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.payments)) {
+        this.resetServerApiCooldown();
+        return data.payments as PaymentRecord[];
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static async fetchQuotesFromServer(): Promise<Quotation[] | null> {
+    if (this.isServerApiCoolingDown()) return null;
+    const token = await this.getBestAuthToken();
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch('/api/chambers/quotes', {
+        credentials: 'same-origin',
+        headers,
+      });
+      if (res.status === 404) {
+        this.markServerApiUnavailable();
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.quotes)) {
+        this.resetServerApiCooldown();
+        return data.quotes as Quotation[];
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  static async fetchServerDiagnostics(): Promise<any | null> {
+    if (this.isServerApiCoolingDown()) return null;
+    const token = await this.getBestAuthToken();
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch('/api/chambers/diagnostics', {
+        credentials: 'same-origin',
+        headers,
+      });
+      if (res.status === 404) {
+        this.markServerApiUnavailable();
+        return null;
+      }
+      const data = await res.json().catch(() => null);
+      if (data && typeof data === 'object') {
+        return { httpStatus: res.status, ...data };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   static async fetchWorkspaceSnapshotFromServer(): Promise<{
     matters?: LegalMatter[] | null;
     clients?: Client[] | null;
@@ -959,6 +1106,15 @@ export class ChambersCloudService {
     leaveRequests?: LeaveRequest[] | null;
     leaveBalances?: LeaveBalance[] | null;
     chambersSettings?: ChambersSettings | null;
+    meta?: {
+      callerId?: string;
+      callerEmail?: string;
+      callerRole?: string;
+      canViewAll?: boolean;
+      canBilling?: boolean;
+      rawCounts?: Record<string, number | null>;
+      tableErrors?: Record<string, string>;
+    };
     authRequired?: boolean;
     serverUnconfigured?: boolean;
   } | null> {
@@ -1004,6 +1160,7 @@ export class ChambersCloudService {
           leaveRequests: data.leaveRequests,
           leaveBalances: data.leaveBalances,
           chambersSettings: data.chambersSettings,
+          meta: data.meta,
         };
       }
       return null;
@@ -1899,8 +2056,12 @@ export class ChambersCloudService {
   // ==========================================================================
   static async fetchFeeNotes(): Promise<FeeNote[] | null> {
     const supabase = getSupabaseClient();
-    if (!supabase || !isSupabaseConfigured()) return null;
-    if (!(await this.hasSupabaseSession(supabase))) return null;
+    if (!supabase || !isSupabaseConfigured()) {
+      return this.fetchFeeNotesFromServer();
+    }
+    if (!(await this.hasSupabaseSession(supabase))) {
+      return this.fetchFeeNotesFromServer();
+    }
 
     try {
       const { data, error } = await this.fetchAllSupabaseRows(supabase, 'fee_notes', {
@@ -1910,13 +2071,24 @@ export class ChambersCloudService {
 
       if (error) {
         console.warn('[ChambersCloudService] fetchFeeNotes error:', error.message);
-        return null;
+        return this.fetchFeeNotesFromServer();
       }
 
-      return (data || []).map(mapSupabaseFeeNoteToClient);
+      const mapped = (data || []).map(mapSupabaseFeeNoteToClient);
+      if (mapped.length === 0) {
+        const serverNotes = await this.fetchFeeNotesFromServer();
+        if (serverNotes !== null) {
+          return serverNotes;
+        }
+        if (loadSavedFeeNotes().length > 0) {
+          return null;
+        }
+      }
+
+      return mapped;
     } catch (err) {
       console.error('[ChambersCloudService] fetchFeeNotes exception:', err);
-      return null;
+      return this.fetchFeeNotesFromServer();
     }
   }
 
@@ -1961,8 +2133,12 @@ export class ChambersCloudService {
   // ==========================================================================
   static async fetchPayments(): Promise<PaymentRecord[] | null> {
     const supabase = getSupabaseClient();
-    if (!supabase || !isSupabaseConfigured()) return null;
-    if (!(await this.hasSupabaseSession(supabase))) return null;
+    if (!supabase || !isSupabaseConfigured()) {
+      return this.fetchPaymentsFromServer();
+    }
+    if (!(await this.hasSupabaseSession(supabase))) {
+      return this.fetchPaymentsFromServer();
+    }
 
     try {
       const { data, error } = await this.fetchAllSupabaseRows(supabase, 'payments', {
@@ -1972,13 +2148,24 @@ export class ChambersCloudService {
 
       if (error) {
         console.warn('[ChambersCloudService] fetchPayments error:', error.message);
-        return null;
+        return this.fetchPaymentsFromServer();
       }
 
-      return (data || []).map(mapSupabasePaymentToClient);
+      const mapped = (data || []).map(mapSupabasePaymentToClient);
+      if (mapped.length === 0) {
+        const serverPayments = await this.fetchPaymentsFromServer();
+        if (serverPayments !== null) {
+          return serverPayments;
+        }
+        if (loadSavedPayments().length > 0) {
+          return null;
+        }
+      }
+
+      return mapped;
     } catch (err) {
       console.error('[ChambersCloudService] fetchPayments exception:', err);
-      return null;
+      return this.fetchPaymentsFromServer();
     }
   }
 
@@ -2023,8 +2210,12 @@ export class ChambersCloudService {
   // ==========================================================================
   static async fetchQuotes(): Promise<Quotation[] | null> {
     const supabase = getSupabaseClient();
-    if (!supabase || !isSupabaseConfigured()) return null;
-    if (!(await this.hasSupabaseSession(supabase))) return null;
+    if (!supabase || !isSupabaseConfigured()) {
+      return this.fetchQuotesFromServer();
+    }
+    if (!(await this.hasSupabaseSession(supabase))) {
+      return this.fetchQuotesFromServer();
+    }
 
     try {
       const { data, error } = await this.fetchAllSupabaseRows(supabase, 'quotations', {
@@ -2034,13 +2225,24 @@ export class ChambersCloudService {
 
       if (error) {
         console.warn('[ChambersCloudService] fetchQuotes error:', error.message);
-        return null;
+        return this.fetchQuotesFromServer();
       }
 
-      return (data || []).map(mapSupabaseQuoteToClient);
+      const mapped = (data || []).map(mapSupabaseQuoteToClient);
+      if (mapped.length === 0) {
+        const serverQuotes = await this.fetchQuotesFromServer();
+        if (serverQuotes !== null) {
+          return serverQuotes;
+        }
+        if (loadSavedQuotes().length > 0) {
+          return null;
+        }
+      }
+
+      return mapped;
     } catch (err) {
       console.error('[ChambersCloudService] fetchQuotes exception:', err);
-      return null;
+      return this.fetchQuotesFromServer();
     }
   }
 

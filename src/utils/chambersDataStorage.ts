@@ -931,6 +931,15 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
   leaveBalances: LeaveBalance[];
   authRequired?: boolean;
   serverUnconfigured?: boolean;
+  snapshotMeta?: {
+    callerId?: string;
+    callerEmail?: string;
+    callerRole?: string;
+    canViewAll?: boolean;
+    canBilling?: boolean;
+    rawCounts?: Record<string, number | null>;
+    tableErrors?: Record<string, string>;
+  };
 }> {
   let [
     matters,
@@ -1024,32 +1033,42 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
     }
   }
 
+  const tableErrors = snapshot?.meta?.tableErrors || {};
+
   // Only overwrite existing localStorage cache if the cloud/server returned valid data (or if cache is empty).
-  // Never wipe populated local cache with [] if auth failed or server wasn't reachable.
-  const canUpdateCache = <T>(incoming: T[] | null | undefined, existing: T[]): incoming is T[] => {
+  // Never wipe populated local cache with [] if auth failed, server wasn't reachable, or table query errored.
+  const canUpdateCache = <T>(
+    incoming: T[] | null | undefined,
+    existing: T[],
+    tableKey?: string
+  ): incoming is T[] => {
     if (incoming == null) return false;
-    if (incoming.length === 0 && existing.length > 0 && (authRequired || serverUnconfigured)) {
+    if (
+      incoming.length === 0 &&
+      existing.length > 0 &&
+      (authRequired || serverUnconfigured || (tableKey && Boolean(tableErrors[tableKey])))
+    ) {
       return false;
     }
     return true;
   };
 
-  if (canUpdateCache(matters, loadSavedMatters())) saveStoredMattersCache(matters);
-  if (canUpdateCache(tasks, loadSavedTasks())) saveStoredTasksCache(tasks);
-  if (canUpdateCache(clients, loadSavedClients())) saveStoredClientsCache(clients);
-  if (canUpdateCache(deadlines, loadSavedDeadlines())) saveStoredDeadlinesCache(deadlines);
-  if (canUpdateCache(activities, loadSavedActivities())) saveStoredActivitiesCache(activities);
-  if (canUpdateCache(notifications, loadSavedNotifications())) saveStoredNotificationsCache(notifications);
-  if (canUpdateCache(feeNotes, loadSavedFeeNotes())) saveStoredFeeNotesCache(feeNotes);
-  if (canUpdateCache(payments, loadSavedPayments())) saveStoredPaymentsCache(payments);
-  if (canUpdateCache(quotes, loadSavedQuotes())) saveStoredQuotesCache(quotes);
-  if (canUpdateCache(documents, loadSavedDocumentItems())) saveStoredDocumentItemsCache(documents);
-  if (canUpdateCache(folders, loadSavedDocumentFolders())) saveStoredDocumentFoldersCache(folders);
-  if (canUpdateCache(drafts, loadSavedDocumentDrafts())) saveStoredDocumentDraftsCache(drafts);
-  if (canUpdateCache(onboardings, loadSavedOnboardings())) saveStoredOnboardingsCache(onboardings);
-  if (canUpdateCache(timeEntries, loadSavedTimeEntries())) saveStoredTimeEntriesCache(timeEntries);
-  if (canUpdateCache(leaveRequests, loadSavedLeaveRequests())) saveStoredLeaveRequestsCache(leaveRequests);
-  if (canUpdateCache(leaveBalances, loadSavedLeaveBalances())) saveStoredLeaveBalancesCache(leaveBalances);
+  if (canUpdateCache(matters, loadSavedMatters(), 'matters')) saveStoredMattersCache(matters);
+  if (canUpdateCache(tasks, loadSavedTasks(), 'tasks')) saveStoredTasksCache(tasks);
+  if (canUpdateCache(clients, loadSavedClients(), 'clients')) saveStoredClientsCache(clients);
+  if (canUpdateCache(deadlines, loadSavedDeadlines(), 'deadlines')) saveStoredDeadlinesCache(deadlines);
+  if (canUpdateCache(activities, loadSavedActivities(), 'activities')) saveStoredActivitiesCache(activities);
+  if (canUpdateCache(notifications, loadSavedNotifications(), 'notifications')) saveStoredNotificationsCache(notifications);
+  if (canUpdateCache(feeNotes, loadSavedFeeNotes(), 'fee_notes')) saveStoredFeeNotesCache(feeNotes);
+  if (canUpdateCache(payments, loadSavedPayments(), 'payments')) saveStoredPaymentsCache(payments);
+  if (canUpdateCache(quotes, loadSavedQuotes(), 'quotations')) saveStoredQuotesCache(quotes);
+  if (canUpdateCache(documents, loadSavedDocumentItems(), 'documents')) saveStoredDocumentItemsCache(documents);
+  if (canUpdateCache(folders, loadSavedDocumentFolders(), 'document_folders')) saveStoredDocumentFoldersCache(folders);
+  if (canUpdateCache(drafts, loadSavedDocumentDrafts(), 'document_drafts')) saveStoredDocumentDraftsCache(drafts);
+  if (canUpdateCache(onboardings, loadSavedOnboardings(), 'client_onboardings')) saveStoredOnboardingsCache(onboardings);
+  if (canUpdateCache(timeEntries, loadSavedTimeEntries(), 'time_entries')) saveStoredTimeEntriesCache(timeEntries);
+  if (canUpdateCache(leaveRequests, loadSavedLeaveRequests(), 'leave_requests')) saveStoredLeaveRequestsCache(leaveRequests);
+  if (canUpdateCache(leaveBalances, loadSavedLeaveBalances(), 'leave_balances')) saveStoredLeaveBalancesCache(leaveBalances);
 
   return {
     matters: matters != null ? matters : loadSavedMatters(),
@@ -1070,6 +1089,7 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
     leaveBalances: leaveBalances != null ? leaveBalances : loadSavedLeaveBalances(),
     authRequired,
     serverUnconfigured,
+    snapshotMeta: snapshot?.meta,
   };
 }
 

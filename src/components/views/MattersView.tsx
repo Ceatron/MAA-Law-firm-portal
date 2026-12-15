@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { AlertCircle } from 'lucide-react';
 import {
   LegalMatter,
   Advocate,
@@ -25,6 +26,9 @@ interface MattersViewProps {
   isManagingAdvocate?: boolean;
   allAdvocates?: Advocate[];
   onDeleteMatter?: (matterId: string) => void;
+  cloudSyncNotice?: string | null;
+  onOpenHealthCheck?: () => void;
+  onReconnectSession?: () => void;
 }
 
 export const MattersView: React.FC<MattersViewProps> = ({
@@ -39,6 +43,9 @@ export const MattersView: React.FC<MattersViewProps> = ({
   isManagingAdvocate = true,
   allAdvocates = loadVisibleStaffRoster(),
   onDeleteMatter,
+  cloudSyncNotice,
+  onOpenHealthCheck,
+  onReconnectSession,
 }) => {
   const [mattersSubView, setMattersSubView] = useState<'all' | 'archived' | 'analytics'>('all');
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
@@ -149,6 +156,39 @@ export const MattersView: React.FC<MattersViewProps> = ({
           </button>
         </nav>
       </div>
+
+      {/* Cloud Diagnostic Notice when matters list is blocked/empty */}
+      {userActiveMatters.length === 0 && cloudSyncNotice && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="flex-1 space-y-2">
+              <p className="font-semibold">Matters cloud synchronization notice</p>
+              <p className="text-[11px] text-amber-900 leading-relaxed">{cloudSyncNotice}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenHealthCheck && (
+                  <button
+                    type="button"
+                    onClick={onOpenHealthCheck}
+                    className="rounded-lg bg-amber-800 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-900 cursor-pointer"
+                  >
+                    Open Database Health Check
+                  </button>
+                )}
+                {onReconnectSession && (
+                  <button
+                    type="button"
+                    onClick={onReconnectSession}
+                    className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                  >
+                    Reconnect Session
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Sub-view Content */}
       {mattersSubView === 'all' && (

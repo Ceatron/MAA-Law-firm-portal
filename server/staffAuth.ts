@@ -486,15 +486,24 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
         (s) => s.id === verified.sub || normalizeEmail(s.email) === normalizeEmail(verified.email)
       ) || null;
 
-    if (supabase && verified.email) {
+    if (supabase && (verified.email || verified.sub)) {
       try {
-        const { data: staffRow } = await supabase
-          .from('staff_users')
-          .select('*')
-          .ilike('email', normalizeEmail(verified.email))
-          .maybeSingle();
-        if (staffRow) {
-          return mapSupabaseStaffRow(staffRow, localMatch || { id: verified.sub, email: verified.email, role: verified.role });
+        const cleanVerifiedEmail = normalizeEmail(verified.email);
+        const orClauses = [
+          verified.sub ? `id.eq.${verified.sub}` : '',
+          cleanVerifiedEmail ? `email.ilike.${cleanVerifiedEmail}` : '',
+        ].filter(Boolean);
+        if (orClauses.length > 0) {
+          const { data: staffRows } = await supabase
+            .from('staff_users')
+            .select('*')
+            .or(orClauses.join(','))
+            .limit(5);
+          if (Array.isArray(staffRows) && staffRows.length > 0) {
+            const exactEmailRow = staffRows.find((r) => normalizeEmail(r.email) === cleanVerifiedEmail);
+            const staffRow = exactEmailRow || staffRows[0];
+            return mapSupabaseStaffRow(staffRow, localMatch || { id: verified.sub, email: verified.email, role: verified.role });
+          }
         }
       } catch {
         // Ignore lookup failure and fall back to localMatch
@@ -511,15 +520,25 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
       const { data, error } = await supabase.auth.getUser(token);
       if (!error && data?.user?.email) {
         const userEmail = normalizeEmail(data.user.email);
-        const rosterMatch = roster.find((s) => normalizeEmail(s.email) === userEmail) || null;
+        const userId = String(data.user.id || '').trim();
+        const rosterMatch =
+          roster.find((s) => normalizeEmail(s.email) === userEmail) ||
+          (userId ? roster.find((s) => s.id === userId) : undefined) ||
+          null;
         try {
-          const { data: staffRow } = await supabase
+          const orClauses = [
+            userEmail ? `email.ilike.${userEmail}` : '',
+            userId ? `id.eq.${userId}` : '',
+          ].filter(Boolean);
+          const { data: staffRows } = await supabase
             .from('staff_users')
             .select('*')
-            .ilike('email', userEmail)
-            .maybeSingle();
-          if (staffRow) {
-            return mapSupabaseStaffRow(staffRow, rosterMatch || { id: data.user.id, email: userEmail });
+            .or(orClauses.join(','))
+            .limit(5);
+          if (Array.isArray(staffRows) && staffRows.length > 0) {
+            const exactEmailRow = staffRows.find((r) => normalizeEmail(r.email) === userEmail);
+            const staffRow = exactEmailRow || staffRows[0];
+            return mapSupabaseStaffRow(staffRow, rosterMatch || { id: userId || userEmail, email: userEmail });
           }
         } catch {
           // Fall back to roster match or authenticated Supabase user metadata below
@@ -843,9 +862,15 @@ export function registerStaffAuthRoutes(app: Express): void {
   app.get('/api/auth/session', async (req: Request, res: Response) => {
     try {
       const caller = await resolveAuthenticatedStaff(req);
+      let refreshedToken: string | null = null;
+      if (caller) {
+        refreshedToken = signSessionToken(caller);
+        setSessionCookie(res, req, refreshedToken);
+      }
       return res.json({
         success: true,
         authenticated: Boolean(caller),
+        token: refreshedToken,
         advocate: caller ? sanitizeStaffProfile(caller) : null,
         supabaseConfigured: Boolean(getServerSupabase()),
       });
@@ -853,6 +878,7 @@ export function registerStaffAuthRoutes(app: Express): void {
       return res.json({
         success: true,
         authenticated: false,
+        token: null,
         advocate: null,
         supabaseConfigured: Boolean(getServerSupabase()),
       });
@@ -1061,16 +1087,16 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   const mapServerMatterRow = (row: any) => ({
     id: String(row.id),
-    referenceNumber: row.reference_number || row.id,
+    referenceNumber: row.reference_number || row.referenceNumber || row.id,
     title: row.title || 'Untitled Matter',
-    clientName: row.client_name || '',
-    clientId: row.client_id || '',
-    practiceArea: row.practice_area || 'Civil Litigation',
-    courtRegistry: row.court_registry || undefined,
+    clientName: row.client_name || row.clientName || '',
+    clientId: row.client_id || row.clientId || '',
+    practiceArea: row.practice_area || row.matter_type || row.practiceArea || 'Civil Litigation',
+    courtRegistry: row.court_registry || row.court_station || undefined,
     courtCaseNumber: row.court_case_number || undefined,
     ctsFilingId: row.cts_filing_id || undefined,
     responsibleAdvocateId: row.responsible_advocate_id || '',
-    responsibleAdvocateName: row.responsible_advocate_name || '',
+    responsibleAdvocateName: row.responsible_advocate_name || row.responsible_advocate || '',
     status: row.status || 'Active - In Court',
     nextDeadlineDate: row.next_deadline_date || '',
     nextDeadlineDescription: row.next_deadline_description || '',
@@ -1081,7 +1107,7 @@ export function registerStaffAuthRoutes(app: Express): void {
     feeNotes: row.fee_notes || '',
     billedKES: Number(row.billed_kes || 0),
     paidKES: Number(row.paid_kes || 0),
-    createdDate: row.created_date || row.created_at || new Date().toISOString(),
+    createdDate: row.created_date || row.date_opened || row.created_at || new Date().toISOString(),
     lodgedDate: row.lodged_date || undefined,
     description: row.description || '',
     priority: row.priority || 'Medium',
@@ -1096,6 +1122,144 @@ export function registerStaffAuthRoutes(app: Express): void {
     createdByAdvocateId: row.created_by_advocate_id || undefined,
     createdByName: row.created_by_name || undefined,
   });
+
+  const mapServerFeeNoteRow = (row: any) => ({
+    id: String(row.id),
+    invoiceNumber: row.invoice_number || row.id,
+    clientName: row.client_name || '',
+    clientId: row.client_id || undefined,
+    clientEmail: row.client_email || undefined,
+    clientKraPin: row.client_kra_pin || undefined,
+    clientAddress: row.client_address || undefined,
+    matterId: row.matter_id || undefined,
+    matterRef: row.matter_ref || undefined,
+    matterTitle: row.matter_title || '',
+    dateIssued: row.date_issued || new Date().toISOString().split('T')[0],
+    dueDate: row.due_date || new Date().toISOString().split('T')[0],
+    items: Array.isArray(row.items) ? row.items : [],
+    subtotalKES: Number(row.subtotal_kes || 0),
+    discountKES: Number(row.discount_kes || 0),
+    taxableAmountKES: Number(row.taxable_amount_kes || 0),
+    nonTaxableAmountKES: Number(row.non_taxable_amount_kes || 0),
+    disbursementsKES: Number(row.disbursements_kes || 0),
+    amountKES: Number(row.amount_kes || 0),
+    vatRatePercent: Number(row.vat_rate_percent || 16),
+    vatKES: Number(row.vat_kes || 0),
+    totalKES: Number(row.total_kes || 0),
+    amountPaidKES: Number(row.amount_paid_kes || 0),
+    balanceKES: Number(
+      row.balance_kes !== undefined
+        ? row.balance_kes
+        : Number(row.total_kes || 0) - Number(row.amount_paid_kes || 0)
+    ),
+    status: row.status || 'Unpaid',
+    paymentRef: row.payment_ref || undefined,
+    quoteId: row.quote_id || undefined,
+    quoteNumber: row.quote_number || undefined,
+    notes: row.notes || undefined,
+    customerNotes: row.customer_notes || row.customerNotes || row.notes || undefined,
+    termsAndConditions: row.terms_and_conditions || row.termsAndConditions || undefined,
+    bankDetails: row.bank_details || undefined,
+    paymentsCount: Number(row.payments_count || 0),
+  });
+
+  const mapServerPaymentRow = (row: any) => ({
+    id: String(row.id),
+    receiptNumber: row.receipt_number || row.id,
+    paymentReference: row.payment_reference || '',
+    invoiceId: row.invoice_id || '',
+    invoiceNumber: row.invoice_number || '',
+    clientId: row.client_id || '',
+    clientName: row.client_name || '',
+    matterTitle: row.matter_title || undefined,
+    amountKES: Number(row.amount_kes || 0),
+    paymentMethod: row.payment_method || 'Bank Transfer',
+    paymentDate: row.payment_date || new Date().toISOString().split('T')[0],
+    notes: row.notes || undefined,
+    receivedBy: row.received_by || undefined,
+    createdAt: row.created_at || new Date().toISOString(),
+  });
+
+  const mapServerQuoteRow = (row: any) => ({
+    id: String(row.id),
+    quoteNumber: row.quote_number || row.id,
+    title: row.title || 'Quotation',
+    clientId: row.client_id || '',
+    clientName: row.client_name || '',
+    clientEmail: row.client_email || undefined,
+    clientPhone: row.client_phone || undefined,
+    clientAddress: row.client_address || undefined,
+    clientKraPin: row.client_kra_pin || undefined,
+    matterId: row.matter_id || undefined,
+    matterRef: row.matter_ref || undefined,
+    matterTitle: row.matter_title || undefined,
+    quoteDate: row.quote_date || new Date().toISOString().split('T')[0],
+    expiryDate: row.expiry_date || new Date().toISOString().split('T')[0],
+    items: Array.isArray(row.items) ? row.items : [],
+    subtotalKES: Number(row.subtotal_kes || 0),
+    discountPercent: Number(row.discount_percent || 0),
+    discountKES: Number(row.discount_kes || 0),
+    taxableAmountKES: Number(row.taxable_amount_kes || 0),
+    nonTaxableAmountKES: Number(row.non_taxable_amount_kes || 0),
+    vatKES: Number(row.vat_kes || 0),
+    totalKES: Number(row.total_kes || 0),
+    status: row.status || 'Draft',
+    notes: row.notes || undefined,
+    termsAndConditions: row.terms_and_conditions || undefined,
+    convertedInvoiceId: row.converted_invoice_id || undefined,
+    convertedInvoiceNumber: row.converted_invoice_number || undefined,
+    convertedDate: row.converted_date || undefined,
+    createdBy: row.created_by || undefined,
+    createdAt: row.created_at || new Date().toISOString(),
+    updatedAt: row.updated_at || undefined,
+  });
+
+  const hasBillingAccess = (caller: ServerStaffRecord): boolean => {
+    const roleLower = (caller.role || '').toLowerCase();
+    return Boolean(
+      canServerViewAllMatters(caller) ||
+        roleLower === 'office manager' ||
+        caller.permissions?.canEditBilling ||
+        caller.permissions?.canViewFinancialInsights
+    );
+  };
+
+  const fetchServerPaginatedRows = async (
+    supabase: NonNullable<ReturnType<typeof getServerSupabase>>,
+    table: string,
+    orderCol?: string
+  ): Promise<{ rows: any[] | null; error?: string }> => {
+    const pageSize = 1000;
+    const all: any[] = [];
+    let useOrder = Boolean(orderCol);
+    try {
+      for (let page = 0; page < 50; page++) {
+        const from = page * pageSize;
+        const to = from + pageSize - 1;
+        let query = supabase.from(table).select('*').range(from, to);
+        if (useOrder && orderCol) {
+          query = query.order(orderCol, { ascending: false });
+        }
+        let { data, error } = await query;
+        if (error && useOrder) {
+          useOrder = false;
+          const retry = await supabase.from(table).select('*').range(from, to);
+          data = retry.data;
+          error = retry.error;
+        }
+        if (error) {
+          if (page === 0) return { rows: null, error: error.message };
+          return { rows: all, error: error.message };
+        }
+        const rows = data || [];
+        all.push(...rows);
+        if (rows.length < pageSize) break;
+      }
+      return { rows: all };
+    } catch (err: any) {
+      return { rows: all.length > 0 ? all : null, error: err?.message || 'Unexpected query failure' };
+    }
+  };
 
   app.get('/api/chambers/matters', async (req: Request, res: Response) => {
     try {
@@ -1113,38 +1277,9 @@ export function registerStaffAuthRoutes(app: Express): void {
         });
       }
 
-      const fetchPaginatedRows = async (table: string, orderCol?: string): Promise<any[] | null> => {
-        const pageSize = 1000;
-        const all: any[] = [];
-        let useOrder = Boolean(orderCol);
-        for (let page = 0; page < 50; page++) {
-          const from = page * pageSize;
-          const to = from + pageSize - 1;
-          let query = supabase.from(table).select('*').range(from, to);
-          if (useOrder && orderCol) {
-            query = query.order(orderCol, { ascending: false });
-          }
-          let { data, error } = await query;
-          if (error && useOrder) {
-            useOrder = false;
-            const retry = await supabase.from(table).select('*').range(from, to);
-            data = retry.data;
-            error = retry.error;
-          }
-          if (error) {
-            if (page === 0) return null;
-            break;
-          }
-          const rows = data || [];
-          all.push(...rows);
-          if (rows.length < pageSize) break;
-        }
-        return all;
-      };
-
-      const rows = await fetchPaginatedRows('matters', 'created_date');
+      const { rows, error: mattersError } = await fetchServerPaginatedRows(supabase, 'matters', 'created_date');
       if (rows === null) {
-        return res.status(500).json({ success: false, error: 'Failed to load matters from database.' });
+        return res.status(500).json({ success: false, error: mattersError || 'Failed to load matters from database.' });
       }
 
       const mapped = rows
@@ -1152,13 +1287,15 @@ export function registerStaffAuthRoutes(app: Express): void {
         .filter((m) => m && m.id !== 'mat-dummy-735' && m.referenceNumber !== 'MAA/CIV/2026/735');
 
       if (canServerViewAllMatters(caller)) {
-        return res.json({ success: true, matters: mapped });
+        return res.json({ success: true, matters: mapped, rawCount: rows.length });
       }
 
       // Include task-assigned matters for non-admin advocates
       const assignedMatterIds = new Set<string>();
       try {
-        const { data: taskRows } = await supabase.from('tasks').select('matter_id, assigned_to, assigned_to_id, assigned_to_email, created_by, created_by_id');
+        const { data: taskRows } = await supabase
+          .from('tasks')
+          .select('matter_id, assigned_to, assigned_to_id, assigned_to_email, created_by, created_by_id');
         if (Array.isArray(taskRows)) {
           for (const t of taskRows) {
             const isMine =
@@ -1184,9 +1321,208 @@ export function registerStaffAuthRoutes(app: Express): void {
         assignedMatterIds.has(m.id)
       );
 
-      return res.json({ success: true, matters: visible });
+      return res.json({ success: true, matters: visible, rawCount: rows.length });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to load matters.' });
+    }
+  });
+
+  app.get('/api/chambers/fee-notes', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!caller) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (!hasBillingAccess(caller)) {
+        return res.status(403).json({ success: false, error: 'Billing permissions required.' });
+      }
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({ success: false, configured: false, error: 'Server database connection is not configured.' });
+      }
+      const { rows, error } = await fetchServerPaginatedRows(supabase, 'fee_notes', 'date_issued');
+      if (rows === null) {
+        return res.status(500).json({ success: false, error: error || 'Failed to load fee notes from database.' });
+      }
+      return res.json({ success: true, feeNotes: rows.map(mapServerFeeNoteRow) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to load fee notes.' });
+    }
+  });
+
+  app.get('/api/chambers/payments', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!caller) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (!hasBillingAccess(caller)) {
+        return res.status(403).json({ success: false, error: 'Billing permissions required.' });
+      }
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({ success: false, configured: false, error: 'Server database connection is not configured.' });
+      }
+      const { rows, error } = await fetchServerPaginatedRows(supabase, 'payments', 'payment_date');
+      if (rows === null) {
+        return res.status(500).json({ success: false, error: error || 'Failed to load payments from database.' });
+      }
+      return res.json({ success: true, payments: rows.map(mapServerPaymentRow) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to load payments.' });
+    }
+  });
+
+  app.get('/api/chambers/quotes', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!caller) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (!hasBillingAccess(caller)) {
+        return res.status(403).json({ success: false, error: 'Billing permissions required.' });
+      }
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({ success: false, configured: false, error: 'Server database connection is not configured.' });
+      }
+      const { rows, error } = await fetchServerPaginatedRows(supabase, 'quotations', 'quote_date');
+      if (rows === null) {
+        return res.status(500).json({ success: false, error: error || 'Failed to load quotations from database.' });
+      }
+      return res.json({ success: true, quotes: rows.map(mapServerQuoteRow) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to load quotations.' });
+    }
+  });
+
+  app.get('/api/chambers/diagnostics', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      const supabase = getServerSupabase();
+      const publicUrlConfigured = Boolean((process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim());
+      const publicAnonConfigured = Boolean((process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim());
+      const serviceRoleConfigured = Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim());
+
+      if (!caller) {
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          serverSupabaseConfigured: Boolean(supabase),
+          env: { publicUrlConfigured, publicAnonConfigured, serviceRoleConfigured },
+          error: 'Authentication required for database diagnostics.',
+        });
+      }
+
+      const canViewAll = canServerViewAllMatters(caller);
+      const canBilling = hasBillingAccess(caller);
+
+      if (!supabase) {
+        return res.json({
+          success: true,
+          authenticated: true,
+          serverSupabaseConfigured: false,
+          env: { publicUrlConfigured, publicAnonConfigured, serviceRoleConfigured },
+          caller: {
+            id: caller.id,
+            name: caller.name,
+            email: caller.email,
+            role: caller.role,
+            canViewAllMatters: canViewAll,
+            canBilling,
+          },
+          staffUsersMatched: false,
+          tableCounts: {},
+          tableErrors: {},
+        });
+      }
+
+      const tablesToCheck = [
+        'matters',
+        'fee_notes',
+        'payments',
+        'clients',
+        'tasks',
+        'deadlines',
+        'quotations',
+        'staff_users',
+        'activities',
+        'notifications',
+        'documents',
+        'document_folders',
+        'document_drafts',
+        'client_onboardings',
+        'leave_requests',
+        'leave_balances',
+        'time_entries',
+        'chambers_settings',
+      ];
+
+      let staffRowSummary: { id: string; email: string; role: string; is_system_admin?: boolean } | null = null;
+      try {
+        const cleanEmail = normalizeEmail(caller.email);
+        const orParts = [
+          caller.id ? `id.eq.${caller.id}` : '',
+          cleanEmail ? `email.ilike.${cleanEmail}` : '',
+        ].filter(Boolean);
+        if (orParts.length > 0) {
+          const { data: staffMatches } = await supabase
+            .from('staff_users')
+            .select('id, email, role, is_system_admin')
+            .or(orParts.join(','))
+            .limit(1);
+          if (Array.isArray(staffMatches) && staffMatches.length > 0) {
+            staffRowSummary = staffMatches[0];
+          }
+        }
+      } catch {
+        staffRowSummary = null;
+      }
+
+      const tableCounts: Record<string, number | null> = {};
+      const tableErrors: Record<string, string> = {};
+
+      if (canViewAll || canBilling) {
+        await Promise.all(
+          tablesToCheck.map(async (tbl) => {
+            try {
+              const { count, error } = await supabase
+                .from(tbl)
+                .select('*', { count: 'exact', head: true });
+              if (error) {
+                tableCounts[tbl] = null;
+                tableErrors[tbl] = error.message;
+              } else {
+                tableCounts[tbl] = count ?? 0;
+              }
+            } catch (err: any) {
+              tableCounts[tbl] = null;
+              tableErrors[tbl] = err?.message || 'Count failed';
+            }
+          })
+        );
+      }
+
+      return res.json({
+        success: true,
+        authenticated: true,
+        serverSupabaseConfigured: true,
+        env: { publicUrlConfigured, publicAnonConfigured, serviceRoleConfigured },
+        caller: {
+          id: caller.id,
+          name: caller.name,
+          email: caller.email,
+          role: caller.role,
+          canViewAllMatters: canViewAll,
+          canBilling,
+        },
+        staffUsersMatched: Boolean(staffRowSummary),
+        staffUsersRecord: staffRowSummary,
+        tableCounts,
+        tableErrors,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Diagnostics failed.' });
     }
   });
 
@@ -1345,13 +1681,8 @@ export function registerStaffAuthRoutes(app: Express): void {
       }
 
       const canViewAll = canServerViewAllMatters(caller);
-      const roleLower = (caller.role || '').toLowerCase();
-      const canBilling = Boolean(
-        canViewAll ||
-          roleLower === 'office manager' ||
-          caller.permissions?.canEditBilling ||
-          caller.permissions?.canViewFinancialInsights
-      );
+      const canBilling = hasBillingAccess(caller);
+      const tableErrors: Record<string, string> = {};
 
       const safeSelect = async (table: string) => {
         const pageSize = 1000;
@@ -1363,6 +1694,7 @@ export function registerStaffAuthRoutes(app: Express): void {
             const { data, error } = await supabase.from(table).select('*').range(from, to);
             if (error) {
               console.warn(`[Workspace Snapshot] Select failed on ${table}:`, error.message);
+              tableErrors[table] = error.message;
               return page === 0 ? null : collected;
             }
             const chunk = data || [];
@@ -1372,6 +1704,7 @@ export function registerStaffAuthRoutes(app: Express): void {
           return collected;
         } catch (err: any) {
           console.warn(`[Workspace Snapshot] Select exception on ${table}:`, err?.message || err);
+          tableErrors[table] = err?.message || 'Select exception';
           return collected.length > 0 ? collected : null;
         }
       };
@@ -1545,96 +1878,11 @@ export function registerStaffAuthRoutes(app: Express): void {
             normalizeEmail(n.recipientEmail) === normalizeEmail(caller.email)
         );
 
-      const feeNotes = (rawFeeNotes || []).map((row: any) => ({
-        id: String(row.id),
-        invoiceNumber: row.invoice_number || row.id,
-        clientName: row.client_name || '',
-        clientId: row.client_id || undefined,
-        clientEmail: row.client_email || undefined,
-        clientKraPin: row.client_kra_pin || undefined,
-        clientAddress: row.client_address || undefined,
-        matterId: row.matter_id || undefined,
-        matterRef: row.matter_ref || undefined,
-        matterTitle: row.matter_title || '',
-        dateIssued: row.date_issued || new Date().toISOString().split('T')[0],
-        dueDate: row.due_date || new Date().toISOString().split('T')[0],
-        items: Array.isArray(row.items) ? row.items : [],
-        subtotalKES: Number(row.subtotal_kes || 0),
-        discountKES: Number(row.discount_kes || 0),
-        taxableAmountKES: Number(row.taxable_amount_kes || 0),
-        nonTaxableAmountKES: Number(row.non_taxable_amount_kes || 0),
-        disbursementsKES: Number(row.disbursements_kes || 0),
-        amountKES: Number(row.amount_kes || 0),
-        vatRatePercent: Number(row.vat_rate_percent || 16),
-        vatKES: Number(row.vat_kes || 0),
-        totalKES: Number(row.total_kes || 0),
-        amountPaidKES: Number(row.amount_paid_kes || 0),
-        balanceKES: Number(
-          row.balance_kes !== undefined
-            ? row.balance_kes
-            : Number(row.total_kes || 0) - Number(row.amount_paid_kes || 0)
-        ),
-        status: row.status || 'Unpaid',
-        paymentRef: row.payment_ref || undefined,
-        quoteId: row.quote_id || undefined,
-        quoteNumber: row.quote_number || undefined,
-        notes: row.notes || undefined,
-        customerNotes: row.customer_notes || row.customerNotes || row.notes || undefined,
-        termsAndConditions: row.terms_and_conditions || row.termsAndConditions || undefined,
-        bankDetails: row.bank_details || undefined,
-        paymentsCount: Number(row.payments_count || 0),
-      }));
+      const feeNotes = (rawFeeNotes || []).map(mapServerFeeNoteRow);
 
-      const payments = (rawPayments || []).map((row: any) => ({
-        id: String(row.id),
-        receiptNumber: row.receipt_number || row.id,
-        paymentReference: row.payment_reference || '',
-        invoiceId: row.invoice_id || '',
-        invoiceNumber: row.invoice_number || '',
-        clientId: row.client_id || '',
-        clientName: row.client_name || '',
-        matterTitle: row.matter_title || undefined,
-        amountKES: Number(row.amount_kes || 0),
-        paymentMethod: row.payment_method || 'Bank Transfer',
-        paymentDate: row.payment_date || new Date().toISOString().split('T')[0],
-        notes: row.notes || undefined,
-        receivedBy: row.received_by || undefined,
-        createdAt: row.created_at || new Date().toISOString(),
-      }));
+      const payments = (rawPayments || []).map(mapServerPaymentRow);
 
-      const quotes = (rawQuotes || []).map((row: any) => ({
-        id: String(row.id),
-        quoteNumber: row.quote_number || row.id,
-        title: row.title || 'Quotation',
-        clientId: row.client_id || '',
-        clientName: row.client_name || '',
-        clientEmail: row.client_email || undefined,
-        clientPhone: row.client_phone || undefined,
-        clientAddress: row.client_address || undefined,
-        clientKraPin: row.client_kra_pin || undefined,
-        matterId: row.matter_id || undefined,
-        matterRef: row.matter_ref || undefined,
-        matterTitle: row.matter_title || undefined,
-        quoteDate: row.quote_date || new Date().toISOString().split('T')[0],
-        expiryDate: row.expiry_date || new Date().toISOString().split('T')[0],
-        items: Array.isArray(row.items) ? row.items : [],
-        subtotalKES: Number(row.subtotal_kes || 0),
-        discountPercent: Number(row.discount_percent || 0),
-        discountKES: Number(row.discount_kes || 0),
-        taxableAmountKES: Number(row.taxable_amount_kes || 0),
-        nonTaxableAmountKES: Number(row.non_taxable_amount_kes || 0),
-        vatKES: Number(row.vat_kes || 0),
-        totalKES: Number(row.total_kes || 0),
-        status: row.status || 'Draft',
-        notes: row.notes || undefined,
-        termsAndConditions: row.terms_and_conditions || undefined,
-        convertedInvoiceId: row.converted_invoice_id || undefined,
-        convertedInvoiceNumber: row.converted_invoice_number || undefined,
-        convertedDate: row.converted_date || undefined,
-        createdBy: row.created_by || undefined,
-        createdAt: row.created_at || new Date().toISOString(),
-        updatedAt: row.updated_at || undefined,
-      }));
+      const quotes = (rawQuotes || []).map(mapServerQuoteRow);
 
       const documents = (rawDocuments || []).map((row: any) => {
         const versions = Array.isArray(row.versions) ? row.versions : [];
@@ -1786,6 +2034,21 @@ export function registerStaffAuthRoutes(app: Express): void {
         leaveRequests: rawLeaveRequests !== null ? leaveRequests : null,
         leaveBalances: rawLeaveBalances !== null ? leaveBalances : null,
         chambersSettings,
+        meta: {
+          callerId: caller.id,
+          callerEmail: caller.email,
+          callerRole: caller.role,
+          canViewAll,
+          canBilling,
+          rawCounts: {
+            matters: rawMatters ? rawMatters.length : null,
+            feeNotes: rawFeeNotes ? rawFeeNotes.length : null,
+            payments: rawPayments ? rawPayments.length : null,
+            clients: rawClients ? rawClients.length : null,
+            tasks: rawTasks ? rawTasks.length : null,
+          },
+          tableErrors,
+        },
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to load workspace snapshot.' });

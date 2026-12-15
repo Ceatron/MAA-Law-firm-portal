@@ -40,6 +40,9 @@ interface OverviewDashboardProps {
   onOpenNewMatter?: () => void;
   onToggleDeadline: (id: string) => void;
   onSelectMatter?: (matter: LegalMatter) => void;
+  cloudSyncNotice?: string | null;
+  onOpenHealthCheck?: () => void;
+  onReconnectSession?: () => void;
 }
 
 export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
@@ -56,6 +59,9 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   onOpenNewMatter,
   onToggleDeadline,
   onSelectMatter,
+  cloudSyncNotice,
+  onOpenHealthCheck,
+  onReconnectSession,
 }) => {
   const [settings, setSettings] = useState<ChambersSettings>(() => loadChambersSettings());
 
@@ -213,20 +219,53 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             {/* Matters Table */}
             <div className="mt-5 overflow-x-auto">
               {activeMatters.length === 0 ? (
-                <div className="py-8 text-center border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
-                  <Briefcase className="mx-auto h-8 w-8 text-slate-300 mb-2" />
-                  <p className="text-xs font-semibold text-slate-700">No active matters registered</p>
-                  <p className="text-[11px] text-slate-400 mt-0.5 mb-3">Open a new case file to start tracking matters, filings, and deadlines.</p>
-                  {onOpenNewMatter && (
-                    <button
-                      type="button"
-                      onClick={onOpenNewMatter}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-900 shadow-2xs cursor-pointer"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Lodge New Matter</span>
-                    </button>
+                <div className="space-y-3">
+                  {cloudSyncNotice && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-left text-xs text-amber-950">
+                      <div className="flex items-start gap-2.5">
+                        <AlertCircle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div className="flex-1 space-y-2">
+                          <p className="font-semibold">Unable to load cloud matters cleanly</p>
+                          <p className="text-[11px] text-amber-900 leading-relaxed">{cloudSyncNotice}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {onOpenHealthCheck && (
+                              <button
+                                type="button"
+                                onClick={onOpenHealthCheck}
+                                className="rounded-lg bg-amber-800 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-900 cursor-pointer"
+                              >
+                                Open Database Health Check
+                              </button>
+                            )}
+                            {onReconnectSession && (
+                              <button
+                                type="button"
+                                onClick={onReconnectSession}
+                                className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                              >
+                                Reconnect Session
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   )}
+                  <div className="py-8 text-center border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                    <Briefcase className="mx-auto h-8 w-8 text-slate-300 mb-2" />
+                    <p className="text-xs font-semibold text-slate-700">No active matters registered</p>
+                    <p className="text-[11px] text-slate-400 mt-0.5 mb-3">Open a new case file to start tracking matters, filings, and deadlines.</p>
+                    {onOpenNewMatter && (
+                      <button
+                        type="button"
+                        onClick={onOpenNewMatter}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-900 shadow-2xs cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Lodge New Matter</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <table className="w-full text-left text-xs">

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { getSupabaseClient, isSupabaseConfigured, getSupabaseUrl } from '../utils/supabaseClient';
 import { SupabaseMigrationService } from '../services/SupabaseMigrationService';
+import { ChambersCloudService } from '../services/chambersCloudService';
 import { syncAllChambersDataFromCloud } from '../utils/chambersDataStorage';
 import { Advocate } from '../types';
 import { toast } from '../utils/toast';
@@ -26,6 +27,8 @@ interface TableHealth {
   label: string;
   status: 'healthy' | 'warning' | 'error' | 'checking';
   rowCount: number | null;
+  serverRowCount?: number | null;
+  serverError?: string | null;
   latencyMs: number | null;
   error?: string;
 }
@@ -60,6 +63,7 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [lastCheckTime, setLastCheckTime] = useState<string | null>(null);
   const [authEmail, setAuthEmail] = useState<string | null>(null);
+  const [serverDiagnostics, setServerDiagnostics] = useState<any | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<'connected' | 'unreachable' | 'checking'>('checking');
   const [tableHealthList, setTableHealthList] = useState<TableHealth[]>(() =>
     MONITORED_TABLES.map((t) => ({
@@ -67,6 +71,7 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
       label: t.label,
       status: 'checking',
       rowCount: null,
+      serverRowCount: null,
       latencyMs: null,
     }))
   );
@@ -75,15 +80,20 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
     setIsRunningCheck(true);
     setConnectionStatus('checking');
 
+    const diagnosticsPromise = ChambersCloudService.fetchServerDiagnostics().catch(() => null);
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) {
-      setConnectionStatus('unreachable');
+      const diag = await diagnosticsPromise;
+      setServerDiagnostics(diag);
+      setConnectionStatus(diag?.serverSupabaseConfigured ? 'connected' : 'unreachable');
       setIsRunningCheck(false);
       setTableHealthList((prev) =>
         prev.map((t) => ({
           ...t,
-          status: 'error',
-          error: 'Supabase client not configured or missing credentials',
+          status: diag?.tableCounts?.[t.table] != null ? 'warning' : 'error',
+          serverRowCount: diag?.tableCounts?.[t.table] ?? null,
+          serverError: diag?.tableErrors?.[t.table] ?? null,
+          error: 'Supabase client not configured or missing browser credentials',
         }))
       );
       return;
@@ -91,7 +101,11 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
 
     try {
       // Check session
-      const { data: { session } } = await supabase.auth.getSession();
+      const [{ data: { session } }, diag] = await Promise.all([
+        supabase.auth.getSession(),
+        diagnosticsPromise,
+      ]);
+      setServerDiagnostics(diag);
       setAuthEmail(
         session?.user?.email
           ? `Supabase JWT: ${session.user.email}`
@@ -103,11 +117,22 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
 
       for (const t of MONITORED_TABLES) {
         const start = performance.now();
+        const srvCount =
+          diag?.tableCounts && t.table in diag.tableCounts ? diag.tableCounts[t.table] : null;
+        const srvError =
+          diag?.tableErrors && t.table in diag.tableErrors ? diag.tableErrors[t.table] : null;
+
         try {
           const { count, error } = await (supabase.from(t.table) as any)
             .select('*', { count: 'exact', head: true });
 
           const latency = Math.round(performance.now() - start);
+          const clientCount = error ? null : (count ?? 0);
+          const hasRlsDiscrepancy =
+            !error &&
+            typeof srvCount === 'number' &&
+            srvCount > 0 &&
+            (clientCount ?? 0) === 0;
 
           if (error) {
             results.push({
@@ -115,6 +140,8 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
               label: t.label,
               status: 'error',
               rowCount: null,
+              serverRowCount: srvCount,
+              serverError: srvError,
               latencyMs: latency,
               error: error.message || 'Access error',
             });
@@ -122,9 +149,14 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
             results.push({
               table: t.table,
               label: t.label,
-              status: 'healthy',
-              rowCount: count ?? 0,
+              status: hasRlsDiscrepancy || srvError ? 'warning' : 'healthy',
+              rowCount: clientCount,
+              serverRowCount: srvCount,
+              serverError: srvError,
               latencyMs: latency,
+              error: hasRlsDiscrepancy
+                ? `Browser RLS returned 0 while server sees ${srvCount} row(s)`
+                : srvError || undefined,
             });
           }
         } catch (err: any) {
@@ -134,6 +166,8 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
             label: t.label,
             status: 'error',
             rowCount: null,
+            serverRowCount: srvCount,
+            serverError: srvError,
             latencyMs: latency,
             error: err.message || 'Query failed',
           });
@@ -188,6 +222,7 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
 
   const healthyCount = tableHealthList.filter((t) => t.status === 'healthy').length;
   const totalCount = tableHealthList.length;
+  const rlsMismatchTables = tableHealthList.filter((t) => t.status === 'warning');
   const overallHealthy = healthyCount === totalCount && connectionStatus === 'connected';
 
   return (
@@ -217,7 +252,7 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
                 </span>
               </div>
               <p className="text-xs text-stone-500 mt-0.5">
-                Real-time operational status of Supabase production PostgreSQL tables, RLS security policies, and synchronization.
+                Real-time operational status of Supabase production PostgreSQL tables, RLS security policies, and server fallback connectivity.
               </p>
             </div>
           </div>
@@ -313,6 +348,62 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
           </div>
         </div>
 
+        {/* Server & Identity Diagnostics Card */}
+        <div className="mt-4 rounded-xl border border-stone-200 bg-stone-50/80 p-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-stone-200">
+            <span className="font-bold text-stone-800">Server & Identity Diagnostics</span>
+            <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+              serverDiagnostics?.serverSupabaseConfigured
+                ? 'bg-emerald-100 text-emerald-800'
+                : 'bg-amber-100 text-amber-800'
+            }`}>
+              {serverDiagnostics
+                ? serverDiagnostics.serverSupabaseConfigured
+                  ? 'Server Service Key Configured'
+                  : 'Server Service Key Missing'
+                : 'Server Diagnostics Unavailable'}
+            </span>
+          </div>
+          <div className="mt-2.5 grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">
+            <div>
+              <p className="text-stone-500">Active Staff Profile</p>
+              <p className="font-semibold text-stone-900">
+                {currentAdvocate?.name} ({currentAdvocate?.role})
+              </p>
+              <p className="font-mono text-stone-600 truncate">{currentAdvocate?.email}</p>
+            </div>
+            <div>
+              <p className="text-stone-500">Browser Auth Identity</p>
+              <p className="font-semibold text-stone-900 truncate">{authEmail || 'Checking...'}</p>
+              <p className="text-stone-600">
+                Server API Auth: {serverDiagnostics?.httpStatus === 200 ? `Authenticated (${serverDiagnostics?.caller?.email || 'verified'})` : serverDiagnostics?.httpStatus === 401 ? 'Unauthorized (401)' : 'Unavailable'}
+              </p>
+            </div>
+            <div>
+              <p className="text-stone-500">Supabase staff_users Match</p>
+              <p className="font-semibold text-stone-900">
+                {serverDiagnostics?.serverSupabaseConfigured
+                  ? serverDiagnostics.staffUsersMatched
+                    ? 'Matched (row verified)'
+                    : 'No matching row found'
+                  : 'Requires server service key'}
+              </p>
+              <p className="text-stone-600">
+                SUPABASE_SERVICE_ROLE_KEY: {serverDiagnostics?.env?.serviceRoleConfigured ? 'Set' : 'Not Set'}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {rlsMismatchTables.length > 0 && (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <p className="font-semibold">Row-Level Security (RLS) discrepancy detected on {rlsMismatchTables.length} table(s)</p>
+            <p className="mt-0.5 text-[11px] text-amber-800">
+              The server sees rows in {rlsMismatchTables.map((t) => t.table).join(', ')}, while direct browser queries returned 0. Check that your signed-in Supabase Auth email matches a Managing Advocate or billing-enabled row in <code className="font-mono">staff_users</code>.
+            </p>
+          </div>
+        )}
+
         {authEmail?.startsWith('No active Supabase Auth JWT') && (
           <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
             <p className="font-semibold">Supabase Auth session is missing for this browser</p>
@@ -328,7 +419,7 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
         <div className="border-b border-stone-200 px-6 py-4 bg-stone-50/50 flex items-center justify-between">
           <div>
             <h4 className="text-xs font-bold uppercase tracking-wider text-stone-700">Production Table Verification</h4>
-            <p className="text-[11px] text-stone-500 mt-0.5">Live connectivity test, response latency, and row count per schema table</p>
+            <p className="text-[11px] text-stone-500 mt-0.5">Live connectivity test, response latency, browser RLS count, and server count per schema table</p>
           </div>
           <span className="text-xs text-stone-500">
             {healthyCount} of {totalCount} operational
@@ -342,6 +433,8 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
                 <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
                   t.status === 'healthy'
                     ? 'bg-emerald-50 text-emerald-600'
+                    : t.status === 'warning'
+                    ? 'bg-amber-50 text-amber-600'
                     : t.status === 'checking'
                     ? 'bg-stone-100 text-stone-400'
                     : 'bg-rose-50 text-rose-600'
@@ -357,6 +450,9 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-stone-900">{t.label}</p>
                   <p className="text-[11px] font-mono text-stone-500">{t.table}</p>
+                  {t.error && (
+                    <p className="text-[11px] text-amber-700 mt-0.5 truncate max-w-md" title={t.error}>{t.error}</p>
+                  )}
                 </div>
               </div>
 
@@ -367,21 +463,28 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
                   </span>
                 )}
 
-                <div className="w-24 text-right">
-                  <span className="text-xs font-bold text-stone-900">
-                    {t.rowCount !== null ? `${t.rowCount.toLocaleString()} rows` : '—'}
+                <div className="w-36 text-right">
+                  <span className="text-xs font-bold text-stone-900 block">
+                    {t.rowCount !== null ? `${t.rowCount.toLocaleString()} RLS rows` : '—'}
                   </span>
+                  {t.serverRowCount !== undefined && t.serverRowCount !== null && (
+                    <span className="text-[10px] font-mono text-stone-500 block">
+                      Server: {t.serverRowCount.toLocaleString()}
+                    </span>
+                  )}
                 </div>
 
                 <div className="w-24 text-right">
                   <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold ${
                     t.status === 'healthy'
                       ? 'bg-emerald-100 text-emerald-800'
+                      : t.status === 'warning'
+                      ? 'bg-amber-100 text-amber-800'
                       : t.status === 'checking'
                       ? 'bg-stone-100 text-stone-600'
                       : 'bg-rose-100 text-rose-800'
                   }`}>
-                    {t.status === 'healthy' ? 'Operational' : t.status === 'checking' ? 'Testing...' : 'Error'}
+                    {t.status === 'healthy' ? 'Operational' : t.status === 'warning' ? 'RLS Mismatch' : t.status === 'checking' ? 'Testing...' : 'Error'}
                   </span>
                 </div>
               </div>

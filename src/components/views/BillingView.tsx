@@ -128,27 +128,45 @@ export const BillingView: React.FC<BillingViewProps> = ({
         };
 
         const validSnapshot = snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured ? snapshot : null;
+        const snapshotErrors = validSnapshot?.meta?.tableErrors || {};
+        const snapshotUnavailable = !validSnapshot;
+
         const cloudNotes = validSnapshot ? mergeById(clientNotes, validSnapshot.feeNotes) : clientNotes;
         const cloudPayments = validSnapshot ? mergeById(clientPayments, validSnapshot.payments) : clientPayments;
         const cloudQuotes = validSnapshot ? mergeById(clientQuotes, validSnapshot.quotes) : clientQuotes;
 
         if (isCancelled) return;
-        if (cloudNotes != null) {
+        if (
+          cloudNotes != null &&
+          (cloudNotes.length > 0 || (!snapshotUnavailable && !snapshotErrors.fee_notes))
+        ) {
           const cleanNotes = cloudNotes.filter((fn) => !isDummyFeeNote(fn));
-          skipNextFeeNotesSyncRef.current = true;
-          setFeeNotes(cleanNotes);
-          saveStoredFeeNotesCache(cleanNotes);
+          if (cleanNotes.length > 0 || loadSavedFeeNotes().length === 0 || (!snapshotUnavailable && !snapshotErrors.fee_notes)) {
+            skipNextFeeNotesSyncRef.current = true;
+            setFeeNotes(cleanNotes);
+            saveStoredFeeNotesCache(cleanNotes);
+          }
         }
-        if (cloudPayments != null) {
+        if (
+          cloudPayments != null &&
+          (cloudPayments.length > 0 || (!snapshotUnavailable && !snapshotErrors.payments))
+        ) {
           const cleanPayments = cloudPayments.filter((p) => !isDummyPayment(p));
-          skipNextPaymentsSyncRef.current = true;
-          setPayments(cleanPayments);
-          saveStoredPaymentsCache(cleanPayments);
+          if (cleanPayments.length > 0 || loadSavedPayments().length === 0 || (!snapshotUnavailable && !snapshotErrors.payments)) {
+            skipNextPaymentsSyncRef.current = true;
+            setPayments(cleanPayments);
+            saveStoredPaymentsCache(cleanPayments);
+          }
         }
-        if (cloudQuotes != null) {
-          skipNextQuotesSyncRef.current = true;
-          setQuotes(cloudQuotes);
-          saveStoredQuotesCache(cloudQuotes);
+        if (
+          cloudQuotes != null &&
+          (cloudQuotes.length > 0 || (!snapshotUnavailable && !snapshotErrors.quotations))
+        ) {
+          if (cloudQuotes.length > 0 || loadSavedQuotes().length === 0 || (!snapshotUnavailable && !snapshotErrors.quotations)) {
+            skipNextQuotesSyncRef.current = true;
+            setQuotes(cloudQuotes);
+            saveStoredQuotesCache(cloudQuotes);
+          }
         }
       } catch (err) {
         console.warn('[BillingView] Direct cloud load error:', err);

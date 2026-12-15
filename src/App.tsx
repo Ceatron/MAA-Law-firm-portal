@@ -47,7 +47,7 @@ import {
   saveAuthSession,
   clearAuthSession,
 } from './utils/authStorage';
-import { clearInMemoryAuthToken } from './utils/authTokenMemory';
+import { clearInMemoryAuthToken, setInMemoryAuthToken } from './utils/authTokenMemory';
 import {
   loadSavedMatters,
   saveStoredMattersCache,
@@ -269,8 +269,14 @@ export default function App() {
         const sessionRes = await fetch('/api/auth/session', { credentials: 'same-origin' });
         if (sessionRes.ok) {
           const sessionData = await sessionRes.json().catch(() => null);
-          if (active && sessionData?.authenticated && sessionData?.advocate) {
-            serverAdvocate = sessionData.advocate as Advocate;
+          if (active && sessionData?.authenticated) {
+            if (typeof sessionData.token === 'string' && sessionData.token.trim()) {
+              setInMemoryAuthToken(sessionData.token);
+              ChambersCloudService.resetServerApiCooldown();
+            }
+            if (sessionData.advocate) {
+              serverAdvocate = sessionData.advocate as Advocate;
+            }
           }
         }
       } catch {
@@ -454,6 +460,13 @@ export default function App() {
   }, [notifications]);
 
   const hasShownConfigWarningRef = useRef(false);
+  const [cloudSyncIssue, setCloudSyncIssue] = useState<{
+    authRequired?: boolean;
+    serverUnconfigured?: boolean;
+    mattersNotice?: string | null;
+    feeNotesNotice?: string | null;
+  } | null>(null);
+  const [openSettingsSection, setOpenSettingsSection] = useState<'hub' | 'data-health'>('hub');
 
   // Central Chambers Direct Cloud Data Initialization with Role-Scoping
   useEffect(() => {
@@ -473,10 +486,13 @@ export default function App() {
 
         if (isCancelled) return;
 
+        const tableErrors = snapshot.snapshotMeta?.tableErrors || {};
+        const supabase = getSupabaseClient();
+        const sessionCheck = supabase ? await supabase.auth.getSession().catch(() => null) : null;
+        const hasSupabaseSession = Boolean(sessionCheck?.data?.session?.access_token);
+        const jwtEmail = sessionCheck?.data?.session?.user?.email || null;
+
         if (snapshot.authRequired) {
-          const supabase = getSupabaseClient();
-          const sessionCheck = supabase ? await supabase.auth.getSession().catch(() => null) : null;
-          const hasSupabaseSession = Boolean(sessionCheck?.data?.session?.access_token);
           const allCoreEmpty =
             (snapshot.matters?.length || 0) === 0 &&
             (snapshot.clients?.length || 0) === 0 &&
@@ -491,35 +507,104 @@ export default function App() {
             );
             return;
           }
+
+          setCloudSyncIssue({
+            authRequired: true,
+            mattersNotice:
+              (snapshot.matters?.length || 0) === 0
+                ? 'Server session token was not accepted while loading protected matters & fee notes. Sign out and sign back in to restore full access.'
+                : null,
+          });
+        } else if (snapshot.serverUnconfigured) {
+          if (!isSupabaseConfigured() && !hasShownConfigWarningRef.current) {
+            hasShownConfigWarningRef.current = true;
+            toast.warning(
+              'Database connection environment variables are not configured on this server. Firm records cannot sync until Supabase credentials are set.',
+              'Database Not Configured'
+            );
+          }
+
+          const browserAuthNote = !hasSupabaseSession
+            ? 'No active Supabase Auth session was found in this browser'
+            : `Signed-in Supabase account (${jwtEmail || currentAdvocate.email}) returned 0 accessible matters under browser RLS`;
+
+          setCloudSyncIssue({
+            serverUnconfigured: true,
+            mattersNotice:
+              (snapshot.matters?.length || 0) === 0
+                ? `Server fallback is missing SUPABASE_SERVICE_ROLE_KEY and ${browserAuthNote}. Run Database Health Check in Settings or sign out and sign in again.`
+                : null,
+          });
+        } else {
+          const rawMattersCount = snapshot.snapshotMeta?.rawCounts?.matters;
+          let mattersNotice: string | null = null;
+          if (tableErrors.matters) {
+            mattersNotice = `Unable to read matters table from database (${tableErrors.matters}). Open Database Health Check in Settings for details.`;
+          } else if (
+            (snapshot.matters?.length || 0) === 0 &&
+            typeof rawMattersCount === 'number' &&
+            rawMattersCount > 0
+          ) {
+            mattersNotice = `The database contains ${rawMattersCount} matters, but none matched the active user scope (${snapshot.snapshotMeta?.callerEmail || currentAdvocate.email}, role: ${snapshot.snapshotMeta?.callerRole || currentAdvocate.role}).`;
+          } else if (
+            (snapshot.matters?.length || 0) === 0 &&
+            !hasSupabaseSession &&
+            isSupabaseConfigured()
+          ) {
+            mattersNotice =
+              'Browser Supabase Auth session is inactive. Open Database Health Check in Settings or sign out and sign back in.';
+          }
+
+          setCloudSyncIssue(mattersNotice ? { mattersNotice } : null);
         }
 
-        if (snapshot.serverUnconfigured && !isSupabaseConfigured() && !hasShownConfigWarningRef.current) {
-          hasShownConfigWarningRef.current = true;
-          toast.warning(
-            'Database connection environment variables are not configured on this server. Firm records cannot sync until Supabase credentials are set.',
-            'Database Not Configured'
-          );
-        }
-
-        if (Array.isArray(snapshot.matters) && (snapshot.matters.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+        if (
+          Array.isArray(snapshot.matters) &&
+          (snapshot.matters.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.matters))
+        ) {
           setMatters(snapshot.matters);
         }
-        if (Array.isArray(snapshot.clients) && (snapshot.clients.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+        if (
+          Array.isArray(snapshot.clients) &&
+          (snapshot.clients.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.clients))
+        ) {
           setClients(snapshot.clients);
         }
-        if (Array.isArray(snapshot.tasks) && (snapshot.tasks.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+        if (
+          Array.isArray(snapshot.tasks) &&
+          (snapshot.tasks.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.tasks))
+        ) {
           setTasks(snapshot.tasks);
         }
-        if (Array.isArray(snapshot.deadlines) && (snapshot.deadlines.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+        if (
+          Array.isArray(snapshot.deadlines) &&
+          (snapshot.deadlines.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.deadlines))
+        ) {
           setDeadlines(snapshot.deadlines);
         }
-        if (Array.isArray(snapshot.activities) && (snapshot.activities.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+        if (
+          Array.isArray(snapshot.activities) &&
+          (snapshot.activities.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.activities))
+        ) {
           setActivities(snapshot.activities);
         }
-        if (Array.isArray(snapshot.notifications) && (snapshot.notifications.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+        if (
+          Array.isArray(snapshot.notifications) &&
+          (snapshot.notifications.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.notifications))
+        ) {
           setNotifications(snapshot.notifications);
         }
-        if (Array.isArray(snapshot.feeNotes) && (snapshot.feeNotes.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+        if (
+          Array.isArray(snapshot.feeNotes) &&
+          (snapshot.feeNotes.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.fee_notes))
+        ) {
           setFeeNotes(snapshot.feeNotes);
         }
       } catch (err) {
@@ -1020,7 +1105,10 @@ export default function App() {
         <main className="flex-1 p-4 sm:p-6 lg:p-8 space-y-6">
           {activeTab === 'Overview' && (
             <OverviewDashboard
-              onNavigateTab={setActiveTab}
+              onNavigateTab={(tab) => {
+                if (tab !== 'Settings') setOpenSettingsSection('hub');
+                setActiveTab(tab);
+              }}
               matters={matters}
               deadlines={deadlines}
               clients={clients}
@@ -1033,6 +1121,12 @@ export default function App() {
               onOpenNewMatter={canAssignMatters ? () => setIsNewMatterOpen(true) : undefined}
               onToggleDeadline={handleToggleDeadline}
               onSelectMatter={(m) => setSelectedMatter(m)}
+              cloudSyncNotice={cloudSyncIssue?.mattersNotice}
+              onOpenHealthCheck={() => {
+                setOpenSettingsSection('data-health');
+                setActiveTab('Settings');
+              }}
+              onReconnectSession={cloudSyncIssue?.authRequired ? handleLogout : undefined}
             />
           )}
 
@@ -1049,6 +1143,12 @@ export default function App() {
               isManagingAdvocate={isManagingAdvocate}
               allAdvocates={advocates}
               onDeleteMatter={handleDeleteMatter}
+              cloudSyncNotice={cloudSyncIssue?.mattersNotice}
+              onOpenHealthCheck={() => {
+                setOpenSettingsSection('data-health');
+                setActiveTab('Settings');
+              }}
+              onReconnectSession={cloudSyncIssue?.authRequired ? handleLogout : undefined}
             />
           )}
 
@@ -1146,6 +1246,7 @@ export default function App() {
               currentAdvocate={currentAdvocate}
               isSystemAdmin={isSystemAdmin}
               onOpenBackupModal={() => setIsBackupModalOpen(true)}
+              initialSubTab={openSettingsSection}
             />
           )}
         </main>

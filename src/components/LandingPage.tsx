@@ -275,27 +275,37 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       // 2. Supabase Auth (establish JWT session cleanly without firing doomed 400s)
       if (supabase) {
         let hasActiveSupabaseSession = false;
+        let hasDifferentSupabaseSession = false;
         try {
           const { data: sessionWrap } = await supabase.auth.getSession();
           const currentSessionEmail = normalizeEmailValue(sessionWrap?.session?.user?.email || '');
           if (currentSessionEmail && currentSessionEmail === normalizeEmailValue(authUserEmail)) {
             hasActiveSupabaseSession = true;
+          } else if (currentSessionEmail) {
+            hasDifferentSupabaseSession = true;
           }
         } catch {
           hasActiveSupabaseSession = false;
         }
 
+        if (hasDifferentSupabaseSession) {
+          try {
+            await supabase.auth.signOut();
+          } catch {
+            // Ignore signOut failures before switching Supabase session
+          }
+        }
+
         const rosterCheck = verifyStaffPasswordOrOtp(matched, trimmedPassword);
 
-        // Only attempt Supabase password sign-in when:
+        // Attempt Supabase password sign-in whenever:
         // - not already authenticated for this user in Supabase, AND
-        // - either the server synced Supabase Auth, OR server auth wasn't available/didn't finish and caller has a valid email or matched staff record
+        // - server confirmed login OR server didn't reject password (and caller has a valid email or matched staff record)
         const shouldAttemptSupabasePassword =
           !hasActiveSupabaseSession &&
           (serverAuthSyncedSupabase ||
-            (!authSuccessful &&
-              !serverConfirmedWrongPassword &&
-              (Boolean(matched) || identifier.includes('@'))));
+            authSuccessful ||
+            (!serverConfirmedWrongPassword && (Boolean(matched) || identifier.includes('@'))));
 
         if (shouldAttemptSupabasePassword) {
           let signInData: any = null;
