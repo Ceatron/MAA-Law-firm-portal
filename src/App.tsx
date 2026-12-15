@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { OverviewDashboard } from './components/OverviewDashboard';
@@ -419,6 +419,8 @@ export default function App() {
     saveStoredNotificationsCache(notifications, true);
   }, [notifications]);
 
+  const hasShownConfigWarningRef = useRef(false);
+
   // Central Chambers Direct Cloud Data Initialization with Role-Scoping
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -436,6 +438,34 @@ export default function App() {
         const snapshot = await syncAllChambersDataFromCloud(currentAdvocate);
 
         if (isCancelled) return;
+
+        if (snapshot.authRequired) {
+          const supabase = getSupabaseClient();
+          const sessionCheck = supabase ? await supabase.auth.getSession().catch(() => null) : null;
+          const hasSupabaseSession = Boolean(sessionCheck?.data?.session?.access_token);
+          const allCoreEmpty =
+            (snapshot.matters?.length || 0) === 0 &&
+            (snapshot.clients?.length || 0) === 0 &&
+            (snapshot.tasks?.length || 0) === 0 &&
+            (snapshot.feeNotes?.length || 0) === 0;
+
+          if (!hasSupabaseSession || allCoreEmpty) {
+            await handleLogout();
+            toast.warning(
+              'Your chambers session expired. Please sign in again to load firm records.',
+              'Session Expired'
+            );
+            return;
+          }
+        }
+
+        if (snapshot.serverUnconfigured && !isSupabaseConfigured() && !hasShownConfigWarningRef.current) {
+          hasShownConfigWarningRef.current = true;
+          toast.warning(
+            'Database connection environment variables are not configured on this server. Firm records cannot sync until Supabase credentials are set.',
+            'Database Not Configured'
+          );
+        }
 
         setMatters(snapshot.matters || []);
         setClients(snapshot.clients || []);

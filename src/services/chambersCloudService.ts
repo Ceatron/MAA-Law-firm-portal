@@ -900,6 +900,16 @@ export class ChambersCloudService {
     feeNotes?: FeeNote[] | null;
     payments?: PaymentRecord[] | null;
     quotes?: Quotation[] | null;
+    documents?: DocumentItem[] | null;
+    folders?: DocumentFolder[] | null;
+    drafts?: DocumentDraft[] | null;
+    onboardings?: ClientOnboardingSubmission[] | null;
+    timeEntries?: TimeEntry[] | null;
+    leaveRequests?: LeaveRequest[] | null;
+    leaveBalances?: LeaveBalance[] | null;
+    chambersSettings?: ChambersSettings | null;
+    authRequired?: boolean;
+    serverUnconfigured?: boolean;
   } | null> {
     if (this.isServerApiCoolingDown()) return null;
     const token = await this.getBestAuthToken();
@@ -915,6 +925,12 @@ export class ChambersCloudService {
         this.markServerApiUnavailable();
         return null;
       }
+      if (res.status === 401) {
+        return { authRequired: true };
+      }
+      if (res.status === 503) {
+        return { serverUnconfigured: true };
+      }
       if (!res.ok) return null;
       const data = await res.json();
       if (data?.success) {
@@ -929,6 +945,14 @@ export class ChambersCloudService {
           feeNotes: data.feeNotes,
           payments: data.payments,
           quotes: data.quotes,
+          documents: data.documents,
+          folders: data.folders,
+          drafts: data.drafts,
+          onboardings: data.onboardings,
+          timeEntries: data.timeEntries,
+          leaveRequests: data.leaveRequests,
+          leaveBalances: data.leaveBalances,
+          chambersSettings: data.chambersSettings,
         };
       }
       return null;
@@ -1550,10 +1574,17 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('clients')
         .select('*')
         .order('name', { ascending: true });
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchClients ordered notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('clients').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchClients error:', error.message);
@@ -1612,7 +1643,14 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase.from('deadlines').select('*').order('due_date', { ascending: true });
+      let { data, error } = await supabase.from('deadlines').select('*').order('due_date', { ascending: true });
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchDeadlines ordered notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('deadlines').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchDeadlines error:', error.message);
@@ -1671,11 +1709,18 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('activities')
         .select('*')
         .order('timestamp', { ascending: false })
         .limit(100);
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchActivities ordered notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('activities').select('*').limit(100);
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchActivities error:', error.message);
@@ -1736,9 +1781,16 @@ export class ChambersCloudService {
     try {
       let query = supabase.from('notifications').select('*');
       if (recipientEmail) {
-        query = query.or(`recipient_email.eq.${recipientEmail},recipient_email.is.null`);
+        query = query.or(`recipient_email.ilike.${recipientEmail},recipient_email.is.null`);
       }
-      const { data, error } = await query.order('timestamp', { ascending: false }).limit(50);
+      let { data, error } = await query.order('timestamp', { ascending: false }).limit(50);
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchNotifications ordered notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('notifications').select('*').limit(50);
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchNotifications error:', error.message);
@@ -1820,10 +1872,17 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('fee_notes')
         .select('*')
         .order('date_issued', { ascending: false });
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchFeeNotes ordered notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('fee_notes').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchFeeNotes error:', error.message);
@@ -1882,10 +1941,17 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('payments')
         .select('*')
         .order('payment_date', { ascending: false });
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchPayments ordered notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('payments').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchPayments error:', error.message);
@@ -1944,10 +2010,17 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('quotations')
         .select('*')
         .order('quote_date', { ascending: false });
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchQuotes ordered notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('quotations').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchQuotes error:', error.message);
@@ -2006,10 +2079,16 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('documents')
         .select('*')
         .order('uploaded_date', { ascending: false });
+
+      if (error) {
+        const fallback = await supabase.from('documents').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchDocuments error:', error.message);
@@ -2065,10 +2144,16 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('document_folders')
         .select('*')
         .order('created_date', { ascending: false });
+
+      if (error) {
+        const fallback = await supabase.from('document_folders').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchFolders error:', error.message);
@@ -2124,10 +2209,16 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('document_drafts')
         .select('*')
         .order('last_modified', { ascending: false });
+
+      if (error) {
+        const fallback = await supabase.from('document_drafts').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchDrafts error:', error.message);
@@ -2186,10 +2277,16 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('client_onboardings')
         .select('*')
         .order('submitted_date', { ascending: false });
+
+      if (error) {
+        const fallback = await supabase.from('client_onboardings').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchOnboardings error:', error.message);
@@ -2252,7 +2349,17 @@ export class ChambersCloudService {
       if (matterId) {
         query = query.eq('matter_id', matterId);
       }
-      const { data, error } = await query.order('date', { ascending: false });
+      let { data, error } = await query.order('date', { ascending: false });
+
+      if (error) {
+        let fallbackQuery = supabase.from('time_entries').select('*');
+        if (matterId) {
+          fallbackQuery = fallbackQuery.eq('matter_id', matterId);
+        }
+        const fallback = await fallbackQuery;
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchTimeEntries error:', error.message);
@@ -2311,10 +2418,16 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('leave_requests')
         .select('*')
         .order('requested_on', { ascending: false });
+
+      if (error) {
+        const fallback = await supabase.from('leave_requests').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchLeaveRequests error:', error.message);
@@ -2370,10 +2483,16 @@ export class ChambersCloudService {
     if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('leave_balances')
         .select('*')
         .order('staff_name', { ascending: true });
+
+      if (error) {
+        const fallback = await supabase.from('leave_balances').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchLeaveBalances error:', error.message);

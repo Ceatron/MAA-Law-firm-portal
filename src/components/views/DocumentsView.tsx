@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   FileText,
   Download,
@@ -50,12 +50,16 @@ import { loadVisibleStaffRoster } from '../../utils/staffStorage';
 import {
   loadSavedDocumentItems,
   saveStoredDocumentItems,
+  saveStoredDocumentItemsCache,
   loadSavedDocumentFolders,
   saveStoredDocumentFolders,
+  saveStoredDocumentFoldersCache,
   loadSavedDocumentDrafts,
   saveStoredDocumentDrafts,
+  saveStoredDocumentDraftsCache,
   loadSavedOnboardings,
   saveStoredOnboardings,
+  saveStoredOnboardingsCache,
 } from '../../utils/chambersDataStorage';
 import ChambersCloudService from '../../services/chambersCloudService';
 import { isSupabaseConfigured } from '../../utils/supabaseClient';
@@ -71,23 +75,62 @@ export const DocumentsView: React.FC = () => {
   const [drafts, setDrafts] = useState<DocumentDraft[]>(() => loadSavedDocumentDrafts());
   const [onboardings, setOnboardings] = useState<ClientOnboardingSubmission[]>(() => loadSavedOnboardings());
 
+  const skipNextDocsSyncRef = useRef(true);
+  const skipNextFoldersSyncRef = useRef(true);
+  const skipNextDraftsSyncRef = useRef(true);
+  const skipNextOnboardingsSyncRef = useRef(true);
+
   // Cloud Hydration & Realtime Synchronization
   useEffect(() => {
     let isCancelled = false;
     const loadDocsCloudData = async () => {
-      if (!isSupabaseConfigured()) return;
       try {
-        const [cloudDocs, cloudFolders, cloudDrafts, cloudOnboardings] = await Promise.all([
-          ChambersCloudService.fetchDocuments(),
-          ChambersCloudService.fetchFolders(),
-          ChambersCloudService.fetchDrafts(),
-          ChambersCloudService.fetchOnboardings(),
-        ]);
+        let [cloudDocs, cloudFolders, cloudDrafts, cloudOnboardings] = isSupabaseConfigured()
+          ? await Promise.all([
+              ChambersCloudService.fetchDocuments(),
+              ChambersCloudService.fetchFolders(),
+              ChambersCloudService.fetchDrafts(),
+              ChambersCloudService.fetchOnboardings(),
+            ])
+          : [null, null, null, null];
+
+        const emptyOrNull = (arr: any[] | null | undefined) => !arr || arr.length === 0;
+        if (
+          emptyOrNull(cloudDocs) ||
+          emptyOrNull(cloudFolders) ||
+          emptyOrNull(cloudDrafts) ||
+          emptyOrNull(cloudOnboardings)
+        ) {
+          const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer();
+          if (snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured) {
+            if (emptyOrNull(cloudDocs) && snapshot.documents != null) cloudDocs = snapshot.documents;
+            if (emptyOrNull(cloudFolders) && snapshot.folders != null) cloudFolders = snapshot.folders;
+            if (emptyOrNull(cloudDrafts) && snapshot.drafts != null) cloudDrafts = snapshot.drafts;
+            if (emptyOrNull(cloudOnboardings) && snapshot.onboardings != null) cloudOnboardings = snapshot.onboardings;
+          }
+        }
+
         if (isCancelled) return;
-        if (cloudDocs && cloudDocs.length > 0) setDocuments(cloudDocs);
-        if (cloudFolders && cloudFolders.length > 0) setFolders(cloudFolders);
-        if (cloudDrafts && cloudDrafts.length > 0) setDrafts(cloudDrafts);
-        if (cloudOnboardings && cloudOnboardings.length > 0) setOnboardings(cloudOnboardings);
+        if (cloudDocs != null) {
+          skipNextDocsSyncRef.current = true;
+          setDocuments(cloudDocs);
+          saveStoredDocumentItemsCache(cloudDocs);
+        }
+        if (cloudFolders != null) {
+          skipNextFoldersSyncRef.current = true;
+          setFolders(cloudFolders);
+          saveStoredDocumentFoldersCache(cloudFolders);
+        }
+        if (cloudDrafts != null) {
+          skipNextDraftsSyncRef.current = true;
+          setDrafts(cloudDrafts);
+          saveStoredDocumentDraftsCache(cloudDrafts);
+        }
+        if (cloudOnboardings != null) {
+          skipNextOnboardingsSyncRef.current = true;
+          setOnboardings(cloudOnboardings);
+          saveStoredOnboardingsCache(cloudOnboardings);
+        }
       } catch (err) {
         console.warn('[DocumentsView] Direct cloud load error:', err);
       }
@@ -96,16 +139,28 @@ export const DocumentsView: React.FC = () => {
     loadDocsCloudData();
 
     const handleDocsUpdated = (e: any) => {
-      if (Array.isArray(e.detail)) setDocuments(e.detail);
+      if (Array.isArray(e.detail)) {
+        skipNextDocsSyncRef.current = true;
+        setDocuments(e.detail);
+      }
     };
     const handleFoldersUpdated = (e: any) => {
-      if (Array.isArray(e.detail)) setFolders(e.detail);
+      if (Array.isArray(e.detail)) {
+        skipNextFoldersSyncRef.current = true;
+        setFolders(e.detail);
+      }
     };
     const handleDraftsUpdated = (e: any) => {
-      if (Array.isArray(e.detail)) setDrafts(e.detail);
+      if (Array.isArray(e.detail)) {
+        skipNextDraftsSyncRef.current = true;
+        setDrafts(e.detail);
+      }
     };
     const handleOnboardingsUpdated = (e: any) => {
-      if (Array.isArray(e.detail)) setOnboardings(e.detail);
+      if (Array.isArray(e.detail)) {
+        skipNextOnboardingsSyncRef.current = true;
+        setOnboardings(e.detail);
+      }
     };
 
     window.addEventListener('chambers-documents-updated', handleDocsUpdated);
@@ -122,20 +177,36 @@ export const DocumentsView: React.FC = () => {
     };
   }, []);
 
-  // Automatically sync to storage
+  // Automatically sync local mutations to storage
   useEffect(() => {
+    if (skipNextDocsSyncRef.current) {
+      skipNextDocsSyncRef.current = false;
+      return;
+    }
     saveStoredDocumentItems(documents);
   }, [documents]);
 
   useEffect(() => {
+    if (skipNextFoldersSyncRef.current) {
+      skipNextFoldersSyncRef.current = false;
+      return;
+    }
     saveStoredDocumentFolders(folders);
   }, [folders]);
 
   useEffect(() => {
+    if (skipNextDraftsSyncRef.current) {
+      skipNextDraftsSyncRef.current = false;
+      return;
+    }
     saveStoredDocumentDrafts(drafts);
   }, [drafts]);
 
   useEffect(() => {
+    if (skipNextOnboardingsSyncRef.current) {
+      skipNextOnboardingsSyncRef.current = false;
+      return;
+    }
     saveStoredOnboardings(onboardings);
   }, [onboardings]);
 

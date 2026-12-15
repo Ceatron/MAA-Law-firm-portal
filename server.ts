@@ -24,12 +24,27 @@ async function startServer() {
 
   app.use(express.json({ limit: "10mb" }));
 
+  const getPublicSupabaseConfig = () => ({
+    supabaseUrl: (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || "").trim(),
+    supabaseAnonKey: (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || "").trim(),
+  });
+
   app.get("/api/health", (_req, res) => {
+    const publicCfg = getPublicSupabaseConfig();
     return res.json({
       ok: true,
       service: "chambers-api",
-      supabaseConfigured: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY),
+      supabaseConfigured: Boolean(
+        (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL) &&
+          process.env.SUPABASE_SERVICE_ROLE_KEY
+      ),
+      supabasePublicConfigured: Boolean(publicCfg.supabaseUrl && publicCfg.supabaseAnonKey),
     });
+  });
+
+  app.get("/api/config/public", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    return res.json(getPublicSupabaseConfig());
   });
 
   // Staff Roster & Authentication Routes
@@ -559,18 +574,36 @@ Always format output clearly using Markdown:
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: {
-          server: httpServer,
-        },
+        hmr:
+          process.env.DISABLE_HMR === "true"
+            ? false
+            : {
+                server: httpServer,
+              },
       },
       appType: "spa",
     });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    app.get("*", (req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
+    const indexHtmlPath = path.join(distPath, "index.html");
+    app.use(express.static(distPath, { index: false }));
+    app.get("*", (_req, res) => {
+      try {
+        let html = fs.readFileSync(indexHtmlPath, "utf-8");
+        const safeConfigJson = JSON.stringify(getPublicSupabaseConfig()).replace(/</g, "\\u003c");
+        const runtimeScript = `<script>window.__CHAMBERS_PUBLIC_CONFIG__=${safeConfigJson};</script>`;
+        if (html.includes("</head>")) {
+          html = html.replace("</head>", `${runtimeScript}</head>`);
+        } else {
+          html = `${runtimeScript}${html}`;
+        }
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, max-age=0");
+        return res.send(html);
+      } catch {
+        return res.sendFile(indexHtmlPath);
+      }
     });
   }
 

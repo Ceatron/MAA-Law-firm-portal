@@ -8,7 +8,7 @@
  * 3. 100% Non-destructive: Read-only local data collection. LocalStorage remains fully preserved.
  */
 
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database } from '../types/database';
 import {
   loadSavedMatters,
@@ -32,21 +32,7 @@ import {
 import { loadStaffRoster } from '../utils/staffStorage';
 import { getStoredInteractions } from '../utils/clientServicesStorage';
 import { loadChambersSettings } from '../utils/settingsStorage';
-import { getSupabaseClient, isSupabaseConfigured, SUPABASE_URL } from '../utils/supabaseClient';
-
-const supabaseUrl = SUPABASE_URL;
-
-/**
- * Exported Supabase client initialized safely without placeholder credentials
- */
-export const supabase: SupabaseClient<Database> = (getSupabaseClient() ||
-  createClient<Database>(
-    'https://kbvtwmrpszmyznfhkagy.supabase.co',
-    'public-anon-key',
-    {
-      auth: { persistSession: false, autoRefreshToken: false },
-    }
-  )) as SupabaseClient<Database>;
+import { getSupabaseClient, isSupabaseConfigured, getSupabaseUrl } from '../utils/supabaseClient';
 
 /**
  * Defined 16 localStorage keys for migration
@@ -458,10 +444,10 @@ function normalizeRecordForTable(key: LocalStorageKey, record: any, index: numbe
 }
 
 export class SupabaseMigrationService {
-  private client: SupabaseClient<Database>;
+  private client: SupabaseClient<Database> | null;
 
   constructor(customClient?: SupabaseClient<Database>) {
-    this.client = customClient || supabase;
+    this.client = customClient || getSupabaseClient();
   }
 
   public static isMigrated(): boolean {
@@ -523,13 +509,24 @@ export class SupabaseMigrationService {
     clientOverride?: SupabaseClient<any> | any;
     force?: boolean;
   }): Promise<MigrateAllDataResult> {
-    const activeClient = options?.clientOverride || this.client;
+    const activeClient = options?.clientOverride || this.client || getSupabaseClient();
     const timestamp = new Date().toISOString();
     const errors: string[] = [];
     const resultsByKey: Record<string, MigrationKeyResult> = {};
 
     let totalRecordsFound = 0;
     let totalRecordsUpserted = 0;
+
+    if (!activeClient) {
+      return {
+        success: false,
+        totalRecordsFound: 0,
+        totalRecordsUpserted: 0,
+        errors: ['Supabase client is not configured.'],
+        resultsByKey,
+        timestamp,
+      };
+    }
 
     console.info('[SupabaseMigrationService] Starting migrateAllData() across defined keys...');
 
@@ -714,7 +711,8 @@ export class SupabaseMigrationService {
    */
   public static async executeDryRun(): Promise<DryRunMigrationReport> {
     const timestamp = new Date().toISOString();
-    const endpoint = supabaseUrl.includes('placeholder') ? null : supabaseUrl;
+    const currentUrl = getSupabaseUrl();
+    const endpoint = currentUrl && !currentUrl.includes('placeholder') ? currentUrl : null;
 
     const datasets: DatasetDryRunSummary[] = [
       this.evaluateDataset(
@@ -824,7 +822,7 @@ export class SupabaseMigrationService {
 
     return {
       timestamp,
-      isSupabaseConnected: !supabaseUrl.includes('placeholder'),
+      isSupabaseConnected: isSupabaseConfigured(),
       supabaseEndpoint: endpoint,
       dryRunOnly: true,
       safetyNotice:
@@ -914,11 +912,14 @@ export class SupabaseMigrationService {
       samplePreservedIds: [],
     }));
 
+    const currentUrl = getSupabaseUrl();
+    const endpoint = currentUrl && !currentUrl.includes('placeholder') ? currentUrl : null;
+
     return {
       timestamp: res.timestamp,
       success: res.success,
-      isSupabaseConnected: !supabaseUrl.includes('placeholder'),
-      supabaseEndpoint: supabaseUrl.includes('placeholder') ? null : supabaseUrl,
+      isSupabaseConnected: isSupabaseConfigured(),
+      supabaseEndpoint: endpoint,
       totalRecordsFound: res.totalRecordsFound,
       totalRecordsUpserted: res.totalRecordsUpserted,
       totalDatasetsProcessed: LOCAL_STORAGE_KEYS.length,

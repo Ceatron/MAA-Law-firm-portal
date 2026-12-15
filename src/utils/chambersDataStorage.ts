@@ -411,26 +411,25 @@ export const isDummyFeeNote = (fn: any): boolean => {
   const id = String(fn.id || '').toLowerCase();
   const invNum = String(fn.invoiceNumber || '').trim().toUpperCase();
   const clientName = String(fn.clientName || fn.clientParticulars || '').toLowerCase();
-  const subject = String(fn.subject || fn.matterReference || '').toLowerCase();
+  const subject = String(fn.subject || fn.matterTitle || fn.matterReference || '').toLowerCase();
   const payRef = String(fn.paymentRef || '').toUpperCase();
 
   if (['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(id)) {
     return true;
   }
-  // User directive: Permanently remove the 3 dummy hardcoded invoices:
-  // - Stanbic Bank Kenya Limited (INV-000001, KES 450,000, MPESA-SBK78231)
-  // - Apex Properties Limited (INV-000002, KES 600,000, TXN-APX99214)
-  // - East Africa Grain Mills Limited (INV-000003, KES 750,000, CHQ-EAG00192)
+  if (['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(payRef)) {
+    return true;
+  }
+  // Scope dummy client/subject matching strictly to the 3 dummy seed invoice numbers
   if (
-    clientName.includes('stanbic') ||
-    clientName.includes('apex properties') ||
-    clientName.includes('apex') ||
-    clientName.includes('east africa grain') ||
-    clientName.includes('grain mills') ||
-    subject.includes('commercial recovery') ||
-    subject.includes('elc environmental') ||
-    subject.includes('tax appeals') ||
-    ['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(payRef)
+    ['INV-000001', 'INV-000002', 'INV-000003'].includes(invNum) &&
+    (clientName.includes('stanbic') ||
+      clientName.includes('apex properties') ||
+      clientName.includes('east africa grain') ||
+      clientName.includes('grain mills') ||
+      subject.includes('commercial recovery') ||
+      subject.includes('elc environmental') ||
+      subject.includes('tax appeals'))
   ) {
     return true;
   }
@@ -448,13 +447,13 @@ export const isDummyPayment = (p: any): boolean => {
 
   if (['pay-1', 'pay-2', 'pay-3', 'fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(id) || ['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(invId)) return true;
   if (['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(payRef)) return true;
-  if (['MAA-RCP-2026-001', 'MAA-RCP-2026-002', 'MAA-RCP-2026-003'].includes(rcpNum)) return true;
   if (
-    client.includes('stanbic') ||
-    client.includes('apex properties') ||
-    client.includes('apex') ||
-    client.includes('east africa grain') ||
-    client.includes('grain mills')
+    (['MAA-RCP-2026-001', 'MAA-RCP-2026-002', 'MAA-RCP-2026-003'].includes(rcpNum) ||
+      ['INV-000001', 'INV-000002', 'INV-000003'].includes(invNum)) &&
+    (client.includes('stanbic') ||
+      client.includes('apex properties') ||
+      client.includes('east africa grain') ||
+      client.includes('grain mills'))
   ) {
     return true;
   }
@@ -932,6 +931,8 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
   timeEntries: TimeEntry[];
   leaveRequests: LeaveRequest[];
   leaveBalances: LeaveBalance[];
+  authRequired?: boolean;
+  serverUnconfigured?: boolean;
 }> {
   let [
     matters,
@@ -969,66 +970,105 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
     ChambersCloudService.fetchLeaveBalances(),
   ]);
 
+  const isNullOrEmpty = <T>(val: T[] | null | undefined): boolean => !val || val.length === 0;
+
+  // Trigger server workspace snapshot if ANY collection is null OR empty (since Supabase RLS returns [] when JWT role/email mismatches)
   const needsServerSnapshot =
-    matters == null ||
-    tasks == null ||
-    clients == null ||
-    deadlines == null ||
-    activities == null ||
-    notifications == null ||
-    feeNotes == null ||
-    payments == null ||
-    quotes == null;
+    isNullOrEmpty(matters) ||
+    isNullOrEmpty(tasks) ||
+    isNullOrEmpty(clients) ||
+    isNullOrEmpty(deadlines) ||
+    isNullOrEmpty(activities) ||
+    isNullOrEmpty(notifications) ||
+    isNullOrEmpty(feeNotes) ||
+    isNullOrEmpty(payments) ||
+    isNullOrEmpty(quotes) ||
+    isNullOrEmpty(documents) ||
+    isNullOrEmpty(folders) ||
+    isNullOrEmpty(drafts) ||
+    isNullOrEmpty(onboardings) ||
+    isNullOrEmpty(timeEntries) ||
+    isNullOrEmpty(leaveRequests) ||
+    isNullOrEmpty(leaveBalances);
+
+  let authRequired = false;
+  let serverUnconfigured = false;
 
   if (needsServerSnapshot) {
     const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer();
-    if (snapshot) {
-      if (matters == null && snapshot.matters != null) matters = snapshot.matters;
-      if (tasks == null && snapshot.tasks != null) tasks = snapshot.tasks;
-      if (clients == null && snapshot.clients != null) clients = snapshot.clients;
-      if (deadlines == null && snapshot.deadlines != null) deadlines = snapshot.deadlines;
-      if (activities == null && snapshot.activities != null) activities = snapshot.activities;
-      if (notifications == null && snapshot.notifications != null) notifications = snapshot.notifications;
-      if (feeNotes == null && snapshot.feeNotes != null) feeNotes = snapshot.feeNotes;
-      if (payments == null && snapshot.payments != null) payments = snapshot.payments;
-      if (quotes == null && snapshot.quotes != null) quotes = snapshot.quotes;
+    if (snapshot?.authRequired) {
+      authRequired = true;
+    } else if (snapshot?.serverUnconfigured) {
+      serverUnconfigured = true;
+    } else if (snapshot) {
+      if (isNullOrEmpty(matters) && snapshot.matters != null) matters = snapshot.matters;
+      if (isNullOrEmpty(tasks) && snapshot.tasks != null) tasks = snapshot.tasks;
+      if (isNullOrEmpty(clients) && snapshot.clients != null) clients = snapshot.clients;
+      if (isNullOrEmpty(deadlines) && snapshot.deadlines != null) deadlines = snapshot.deadlines;
+      if (isNullOrEmpty(activities) && snapshot.activities != null) activities = snapshot.activities;
+      if (isNullOrEmpty(notifications) && snapshot.notifications != null) notifications = snapshot.notifications;
+      if (isNullOrEmpty(feeNotes) && snapshot.feeNotes != null) feeNotes = snapshot.feeNotes;
+      if (isNullOrEmpty(payments) && snapshot.payments != null) payments = snapshot.payments;
+      if (isNullOrEmpty(quotes) && snapshot.quotes != null) quotes = snapshot.quotes;
+      if (isNullOrEmpty(documents) && snapshot.documents != null) documents = snapshot.documents;
+      if (isNullOrEmpty(folders) && snapshot.folders != null) folders = snapshot.folders;
+      if (isNullOrEmpty(drafts) && snapshot.drafts != null) drafts = snapshot.drafts;
+      if (isNullOrEmpty(onboardings) && snapshot.onboardings != null) onboardings = snapshot.onboardings;
+      if (isNullOrEmpty(timeEntries) && snapshot.timeEntries != null) timeEntries = snapshot.timeEntries;
+      if (isNullOrEmpty(leaveRequests) && snapshot.leaveRequests != null) leaveRequests = snapshot.leaveRequests;
+      if (isNullOrEmpty(leaveBalances) && snapshot.leaveBalances != null) leaveBalances = snapshot.leaveBalances;
+      if (snapshot.chambersSettings) {
+        saveChambersSettingsCache(snapshot.chambersSettings);
+      }
     }
   }
 
-  if (matters !== null && matters !== undefined) saveStoredMattersCache(matters);
-  if (tasks !== null && tasks !== undefined) saveStoredTasksCache(tasks);
-  if (clients !== null && clients !== undefined) saveStoredClientsCache(clients);
-  if (deadlines !== null && deadlines !== undefined) saveStoredDeadlinesCache(deadlines);
-  if (activities !== null && activities !== undefined) saveStoredActivitiesCache(activities);
-  if (notifications !== null && notifications !== undefined) saveStoredNotificationsCache(notifications);
-  if (feeNotes !== null && feeNotes !== undefined) saveStoredFeeNotesCache(feeNotes);
-  if (payments !== null && payments !== undefined) saveStoredPaymentsCache(payments);
-  if (quotes !== null && quotes !== undefined) saveStoredQuotesCache(quotes);
-  if (documents !== null && documents !== undefined) saveStoredDocumentItemsCache(documents);
-  if (folders !== null && folders !== undefined) saveStoredDocumentFoldersCache(folders);
-  if (drafts !== null && drafts !== undefined) saveStoredDocumentDraftsCache(drafts);
-  if (onboardings !== null && onboardings !== undefined) saveStoredOnboardingsCache(onboardings);
-  if (timeEntries !== null && timeEntries !== undefined) saveStoredTimeEntriesCache(timeEntries);
-  if (leaveRequests !== null && leaveRequests !== undefined) saveStoredLeaveRequestsCache(leaveRequests);
-  if (leaveBalances !== null && leaveBalances !== undefined) saveStoredLeaveBalancesCache(leaveBalances);
+  // Only overwrite existing localStorage cache if the cloud/server returned valid data (or if cache is empty).
+  // Never wipe populated local cache with [] if auth failed or server wasn't reachable.
+  const canUpdateCache = <T>(incoming: T[] | null | undefined, existing: T[]): incoming is T[] => {
+    if (incoming == null) return false;
+    if (incoming.length === 0 && existing.length > 0 && (authRequired || serverUnconfigured)) {
+      return false;
+    }
+    return true;
+  };
+
+  if (canUpdateCache(matters, loadSavedMatters())) saveStoredMattersCache(matters);
+  if (canUpdateCache(tasks, loadSavedTasks())) saveStoredTasksCache(tasks);
+  if (canUpdateCache(clients, loadSavedClients())) saveStoredClientsCache(clients);
+  if (canUpdateCache(deadlines, loadSavedDeadlines())) saveStoredDeadlinesCache(deadlines);
+  if (canUpdateCache(activities, loadSavedActivities())) saveStoredActivitiesCache(activities);
+  if (canUpdateCache(notifications, loadSavedNotifications())) saveStoredNotificationsCache(notifications);
+  if (canUpdateCache(feeNotes, loadSavedFeeNotes())) saveStoredFeeNotesCache(feeNotes);
+  if (canUpdateCache(payments, loadSavedPayments())) saveStoredPaymentsCache(payments);
+  if (canUpdateCache(quotes, loadSavedQuotes())) saveStoredQuotesCache(quotes);
+  if (canUpdateCache(documents, loadSavedDocumentItems())) saveStoredDocumentItemsCache(documents);
+  if (canUpdateCache(folders, loadSavedDocumentFolders())) saveStoredDocumentFoldersCache(folders);
+  if (canUpdateCache(drafts, loadSavedDocumentDrafts())) saveStoredDocumentDraftsCache(drafts);
+  if (canUpdateCache(onboardings, loadSavedOnboardings())) saveStoredOnboardingsCache(onboardings);
+  if (canUpdateCache(timeEntries, loadSavedTimeEntries())) saveStoredTimeEntriesCache(timeEntries);
+  if (canUpdateCache(leaveRequests, loadSavedLeaveRequests())) saveStoredLeaveRequestsCache(leaveRequests);
+  if (canUpdateCache(leaveBalances, loadSavedLeaveBalances())) saveStoredLeaveBalancesCache(leaveBalances);
 
   return {
-    matters: matters !== null && matters !== undefined ? matters : loadSavedMatters(),
-    tasks: tasks !== null && tasks !== undefined ? tasks : loadSavedTasks(),
-    clients: clients !== null && clients !== undefined ? clients : loadSavedClients(),
-    deadlines: deadlines !== null && deadlines !== undefined ? deadlines : loadSavedDeadlines(),
-    activities: activities !== null && activities !== undefined ? activities : loadSavedActivities(),
-    notifications: notifications !== null && notifications !== undefined ? notifications : loadSavedNotifications(),
-    feeNotes: feeNotes !== null && feeNotes !== undefined ? feeNotes : loadSavedFeeNotes(),
-    payments: payments !== null && payments !== undefined ? payments : loadSavedPayments(),
-    quotes: quotes !== null && quotes !== undefined ? quotes : loadSavedQuotes(),
-    documents: documents !== null && documents !== undefined ? documents : loadSavedDocumentItems(),
-    folders: folders !== null && folders !== undefined ? folders : loadSavedDocumentFolders(),
-    drafts: drafts !== null && drafts !== undefined ? drafts : loadSavedDocumentDrafts(),
-    onboardings: onboardings !== null && onboardings !== undefined ? onboardings : loadSavedOnboardings(),
-    timeEntries: timeEntries !== null && timeEntries !== undefined ? timeEntries : loadSavedTimeEntries(),
-    leaveRequests: leaveRequests !== null && leaveRequests !== undefined ? leaveRequests : loadSavedLeaveRequests(),
-    leaveBalances: leaveBalances !== null && leaveBalances !== undefined ? leaveBalances : loadSavedLeaveBalances(),
+    matters: matters != null ? matters : loadSavedMatters(),
+    tasks: tasks != null ? tasks : loadSavedTasks(),
+    clients: clients != null ? clients : loadSavedClients(),
+    deadlines: deadlines != null ? deadlines : loadSavedDeadlines(),
+    activities: activities != null ? activities : loadSavedActivities(),
+    notifications: notifications != null ? notifications : loadSavedNotifications(),
+    feeNotes: feeNotes != null ? feeNotes : loadSavedFeeNotes(),
+    payments: payments != null ? payments : loadSavedPayments(),
+    quotes: quotes != null ? quotes : loadSavedQuotes(),
+    documents: documents != null ? documents : loadSavedDocumentItems(),
+    folders: folders != null ? folders : loadSavedDocumentFolders(),
+    drafts: drafts != null ? drafts : loadSavedDocumentDrafts(),
+    onboardings: onboardings != null ? onboardings : loadSavedOnboardings(),
+    timeEntries: timeEntries != null ? timeEntries : loadSavedTimeEntries(),
+    leaveRequests: leaveRequests != null ? leaveRequests : loadSavedLeaveRequests(),
+    leaveBalances: leaveBalances != null ? leaveBalances : loadSavedLeaveBalances(),
+    authRequired,
+    serverUnconfigured,
   };
 }
 
@@ -1048,13 +1088,19 @@ export async function hydrateFromCentralDatabase(user?: Advocate): Promise<void>
       ChambersCloudService.fetchClients().catch(() => null),
     ]);
 
-    if (cloudFeeNotes == null || cloudPayments == null || cloudMatters == null || cloudClients == null) {
+    const emptyOrNull = (arr: any[] | null | undefined) => !arr || arr.length === 0;
+    if (
+      emptyOrNull(cloudFeeNotes) ||
+      emptyOrNull(cloudPayments) ||
+      emptyOrNull(cloudMatters) ||
+      emptyOrNull(cloudClients)
+    ) {
       const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer().catch(() => null);
-      if (snapshot) {
-        if (cloudFeeNotes == null && snapshot.feeNotes != null) cloudFeeNotes = snapshot.feeNotes;
-        if (cloudPayments == null && snapshot.payments != null) cloudPayments = snapshot.payments;
-        if (cloudMatters == null && snapshot.matters != null) cloudMatters = snapshot.matters;
-        if (cloudClients == null && snapshot.clients != null) cloudClients = snapshot.clients;
+      if (snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured) {
+        if (emptyOrNull(cloudFeeNotes) && snapshot.feeNotes != null) cloudFeeNotes = snapshot.feeNotes;
+        if (emptyOrNull(cloudPayments) && snapshot.payments != null) cloudPayments = snapshot.payments;
+        if (emptyOrNull(cloudMatters) && snapshot.matters != null) cloudMatters = snapshot.matters;
+        if (emptyOrNull(cloudClients) && snapshot.clients != null) cloudClients = snapshot.clients;
       }
     }
 

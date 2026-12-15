@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Download,
   Plus,
@@ -95,31 +95,49 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [payments, setPayments] = useState<PaymentRecord[]>(() => loadSavedPayments());
   const [quotes, setQuotes] = useState<Quotation[]>(() => loadSavedQuotes());
 
+  const skipNextFeeNotesSyncRef = useRef(true);
+  const skipNextPaymentsSyncRef = useRef(true);
+  const skipNextQuotesSyncRef = useRef(true);
+
   // Central Database Hydration & Realtime Synchronization
   useEffect(() => {
     let isCancelled = false;
 
     const loadCentralAndCloudData = async () => {
-      // Fetch directly from Supabase Cloud
-      if (!isSupabaseConfigured()) return;
       try {
-        const [cloudNotes, cloudPayments, cloudQuotes] = await Promise.all([
-          ChambersCloudService.fetchFeeNotes(),
-          ChambersCloudService.fetchPayments(),
-          ChambersCloudService.fetchQuotes(),
-        ]);
+        let [cloudNotes, cloudPayments, cloudQuotes] = isSupabaseConfigured()
+          ? await Promise.all([
+              ChambersCloudService.fetchFeeNotes(),
+              ChambersCloudService.fetchPayments(),
+              ChambersCloudService.fetchQuotes(),
+            ])
+          : [null, null, null];
+
+        const emptyOrNull = (arr: any[] | null | undefined) => !arr || arr.length === 0;
+        if (emptyOrNull(cloudNotes) || emptyOrNull(cloudPayments) || emptyOrNull(cloudQuotes)) {
+          const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer();
+          if (snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured) {
+            if (emptyOrNull(cloudNotes) && snapshot.feeNotes != null) cloudNotes = snapshot.feeNotes;
+            if (emptyOrNull(cloudPayments) && snapshot.payments != null) cloudPayments = snapshot.payments;
+            if (emptyOrNull(cloudQuotes) && snapshot.quotes != null) cloudQuotes = snapshot.quotes;
+          }
+        }
+
         if (isCancelled) return;
-        if (cloudNotes && cloudNotes.length > 0) {
+        if (cloudNotes != null) {
           const cleanNotes = cloudNotes.filter((fn) => !isDummyFeeNote(fn));
+          skipNextFeeNotesSyncRef.current = true;
           setFeeNotes(cleanNotes);
           saveStoredFeeNotesCache(cleanNotes);
         }
-        if (cloudPayments && cloudPayments.length > 0) {
+        if (cloudPayments != null) {
           const cleanPayments = cloudPayments.filter((p) => !isDummyPayment(p));
+          skipNextPaymentsSyncRef.current = true;
           setPayments(cleanPayments);
           saveStoredPaymentsCache(cleanPayments);
         }
-        if (cloudQuotes && cloudQuotes.length > 0) {
+        if (cloudQuotes != null) {
+          skipNextQuotesSyncRef.current = true;
           setQuotes(cloudQuotes);
           saveStoredQuotesCache(cloudQuotes);
         }
@@ -139,6 +157,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           ) {
             return prev;
           }
+          skipNextFeeNotesSyncRef.current = true;
           return e.detail;
         });
       }
@@ -152,6 +171,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           ) {
             return prev;
           }
+          skipNextPaymentsSyncRef.current = true;
           return e.detail;
         });
       }
@@ -165,6 +185,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           ) {
             return prev;
           }
+          skipNextQuotesSyncRef.current = true;
           return e.detail;
         });
       }
@@ -182,20 +203,32 @@ export const BillingView: React.FC<BillingViewProps> = ({
     };
   }, []);
 
-  // Automatically sync state to persistent storage & cloud when modified
+  // Automatically sync local mutations to persistent storage & cloud when modified
   useEffect(() => {
+    if (skipNextFeeNotesSyncRef.current) {
+      skipNextFeeNotesSyncRef.current = false;
+      return;
+    }
     if (feeNotes.length > 0) {
       saveStoredFeeNotes(feeNotes);
     }
   }, [feeNotes]);
 
   useEffect(() => {
+    if (skipNextPaymentsSyncRef.current) {
+      skipNextPaymentsSyncRef.current = false;
+      return;
+    }
     if (payments.length > 0) {
       saveStoredPayments(payments);
     }
   }, [payments]);
 
   useEffect(() => {
+    if (skipNextQuotesSyncRef.current) {
+      skipNextQuotesSyncRef.current = false;
+      return;
+    }
     if (quotes.length > 0) {
       saveStoredQuotes(quotes);
     }
@@ -404,7 +437,14 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   const handleUpdateQuoteStatus = (quoteId: string, newStatus: QuoteStatus) => {
     setQuotes((prev) =>
-      prev.map((q) => (q.id === quoteId ? { ...q, status: newStatus, updatedAt: new Date().toISOString() } : q))
+      prev.map((q) => {
+        if (q.id !== quoteId) return q;
+        const updatedQuote: Quotation = { ...q, status: newStatus, updatedAt: new Date().toISOString() };
+        persistSingleQuote(updatedQuote).catch((err) =>
+          console.warn('[BillingView] Failed to persist quote status update:', err)
+        );
+        return updatedQuote;
+      })
     );
     showToast(`Quote status updated to "${newStatus}".`);
   };
@@ -457,22 +497,23 @@ export const BillingView: React.FC<BillingViewProps> = ({
       paymentsCount: 0,
     };
 
-    // 1. Add new invoice
+    // 1. Add and persist new invoice
     setFeeNotes((prev) => [newInvoice, ...prev]);
+    persistSingleFeeNote(newInvoice).catch((err) =>
+      console.warn('[BillingView] Failed to persist converted fee note:', err)
+    );
 
-    // 2. Update quote status to 'Converted to Fee Note'
-    setQuotes((prev) =>
-      prev.map((q) =>
-        q.id === quote.id
-          ? {
-              ...q,
-              status: 'Converted to Fee Note' as QuoteStatus,
-              convertedInvoiceId: newInvoice.id,
-              convertedInvoiceNumber: newInvoice.invoiceNumber,
-              updatedAt: new Date().toISOString(),
-            }
-          : q
-      )
+    // 2. Update and persist quote status to 'Converted to Fee Note'
+    const updatedQuote: Quotation = {
+      ...quote,
+      status: 'Converted to Fee Note' as QuoteStatus,
+      convertedInvoiceId: newInvoice.id,
+      convertedInvoiceNumber: newInvoice.invoiceNumber,
+      updatedAt: new Date().toISOString(),
+    };
+    setQuotes((prev) => prev.map((q) => (q.id === quote.id ? updatedQuote : q)));
+    persistSingleQuote(updatedQuote).catch((err) =>
+      console.warn('[BillingView] Failed to persist converted quote:', err)
     );
 
     // 3. Close quote preview and open new invoice drawer

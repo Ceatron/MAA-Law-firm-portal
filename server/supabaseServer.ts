@@ -15,8 +15,8 @@ export function getServerSupabase(): SupabaseClient | null {
     return serverSupabaseClient;
   }
 
-  const url = process.env.SUPABASE_URL;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
   if (!url || !serviceKey) {
     return null;

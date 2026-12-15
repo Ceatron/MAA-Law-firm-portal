@@ -7,10 +7,45 @@ import { getServerSupabase } from './supabaseServer.ts';
 const DATA_DIR = path.join(process.cwd(), 'data');
 const STAFF_DB_FILE = path.join(DATA_DIR, 'chambers_staff.json');
 
-// Session signing key: read from env or fall back to ephemeral in-memory random bytes
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32);
+const FALLBACK_SECRET_FILE = path.join(DATA_DIR, '.session_secret');
+let cachedFallbackSecret: string | Buffer | null = null;
+
+// Session signing key: read from env, derive deterministically from service key across Cloud Run instances,
+// or persist locally in data/.session_secret across dev restarts.
 function getSigningSecret(): string | Buffer {
-  return process.env.SESSION_SECRET || EPHEMERAL_SESSION_SECRET;
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim()) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  if (cachedFallbackSecret) {
+    return cachedFallbackSecret;
+  }
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (serviceKey && serviceKey.trim()) {
+    cachedFallbackSecret = crypto
+      .createHmac('sha256', 'chambers-session-key-v1')
+      .update(serviceKey.trim())
+      .digest();
+    return cachedFallbackSecret;
+  }
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (fs.existsSync(FALLBACK_SECRET_FILE)) {
+      const stored = fs.readFileSync(FALLBACK_SECRET_FILE, 'utf-8').trim();
+      if (stored) {
+        cachedFallbackSecret = stored;
+        return cachedFallbackSecret;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(FALLBACK_SECRET_FILE, generated, 'utf-8');
+    cachedFallbackSecret = generated;
+    return cachedFallbackSecret;
+  } catch {
+    cachedFallbackSecret = crypto.randomBytes(32);
+    return cachedFallbackSecret;
+  }
 }
 
 export interface ServerStaffRecord {
@@ -416,11 +451,48 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
   // 1. Check server-signed HMAC session token
   const verified = verifySessionToken(token);
   if (verified) {
-    return (
+    const localMatch =
       roster.find(
         (s) => s.id === verified.sub || normalizeEmail(s.email) === normalizeEmail(verified.email)
-      ) || null
-    );
+      ) || null;
+    if (localMatch) return localMatch;
+
+    const supabaseForSession = getServerSupabase();
+    if (supabaseForSession && verified.email) {
+      try {
+        const { data: staffRow } = await supabaseForSession
+          .from('staff_users')
+          .select('*')
+          .ilike('email', normalizeEmail(verified.email))
+          .maybeSingle();
+        if (staffRow) {
+          return {
+            id: String(staffRow.id || verified.sub),
+            name: staffRow.name || verified.email,
+            title: staffRow.title || staffRow.role || verified.role || 'Advocate',
+            lskRollNo: staffRow.lsk_roll_no || '',
+            avatar: staffRow.avatar || '/avatars/african_lawyer.jpg',
+            email: normalizeEmail(staffRow.email || verified.email),
+            phone: staffRow.phone || '',
+            practiceArea: staffRow.practice_area || 'Commercial Law',
+            activeCasesCount: Number(staffRow.active_cases_count || 0),
+            billableHoursThisMonth: Number(staffRow.billable_hours_this_month || 0),
+            billingRatePerHour: Number(staffRow.billing_rate_per_hour || 0),
+            role: staffRow.role || verified.role || 'Advocate',
+            status: staffRow.status || 'Active',
+            joinedDate: staffRow.joined_date || '2024-01-01',
+            isDeveloper: Boolean(staffRow.is_developer),
+            isSystemAdmin: Boolean(staffRow.is_system_admin),
+            permissions: (staffRow.permissions && Object.keys(staffRow.permissions).length > 0)
+              ? staffRow.permissions
+              : {},
+          };
+        }
+      } catch {
+        // ignore lookup failure
+      }
+    }
+    return null;
   }
 
   // 2. Fallback: verify Supabase JWT if server Supabase client is configured
@@ -735,6 +807,25 @@ export function registerStaffAuthRoutes(app: Express): void {
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Authentication failed.' });
+    }
+  });
+
+  app.get('/api/auth/session', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      return res.json({
+        success: true,
+        authenticated: Boolean(caller),
+        advocate: caller ? sanitizeStaffProfile(caller) : null,
+        supabaseConfigured: Boolean(getServerSupabase()),
+      });
+    } catch {
+      return res.json({
+        success: true,
+        authenticated: false,
+        advocate: null,
+        supabaseConfigured: Boolean(getServerSupabase()),
+      });
     }
   });
 
@@ -1213,9 +1304,13 @@ export function registerStaffAuthRoutes(app: Express): void {
       const safeSelect = async (table: string) => {
         try {
           const { data, error } = await supabase.from(table).select('*');
-          if (error) return null;
+          if (error) {
+            console.warn(`[Workspace Snapshot] Select failed on ${table}:`, error.message);
+            return null;
+          }
           return data || [];
-        } catch {
+        } catch (err: any) {
+          console.warn(`[Workspace Snapshot] Select exception on ${table}:`, err?.message || err);
           return null;
         }
       };
@@ -1230,6 +1325,14 @@ export function registerStaffAuthRoutes(app: Express): void {
         rawFeeNotes,
         rawPayments,
         rawQuotes,
+        rawDocuments,
+        rawFolders,
+        rawDrafts,
+        rawOnboardings,
+        rawTimeEntries,
+        rawLeaveRequests,
+        rawLeaveBalances,
+        rawChambersSettings,
       ] = await Promise.all([
         safeSelect('matters'),
         safeSelect('clients'),
@@ -1240,6 +1343,14 @@ export function registerStaffAuthRoutes(app: Express): void {
         canBilling ? safeSelect('fee_notes') : Promise.resolve([]),
         canBilling ? safeSelect('payments') : Promise.resolve([]),
         canBilling ? safeSelect('quotations') : Promise.resolve([]),
+        safeSelect('documents'),
+        safeSelect('document_folders'),
+        safeSelect('document_drafts'),
+        safeSelect('client_onboardings'),
+        safeSelect('time_entries'),
+        safeSelect('leave_requests'),
+        safeSelect('leave_balances'),
+        safeSelect('chambers_settings'),
       ]);
 
       const mattersAll = (rawMatters || [])
@@ -1464,6 +1575,137 @@ export function registerStaffAuthRoutes(app: Express): void {
         updatedAt: row.updated_at || undefined,
       }));
 
+      const documents = (rawDocuments || []).map((row: any) => {
+        const versions = Array.isArray(row.versions) ? row.versions : [];
+        const firstVer = versions[0];
+        return {
+          id: String(row.id),
+          title: row.title || 'Untitled Document',
+          matterRef: row.matter_ref || '',
+          category: row.category || 'Pleading',
+          fileSize: row.file_size || '1.0 MB',
+          uploadedBy: row.uploaded_by || 'Advocate',
+          uploadedDate: row.uploaded_date || new Date().toISOString().split('T')[0],
+          ctsReceiptNo: row.cts_receipt_no || undefined,
+          currentVersion: row.current_version || 'v1.0',
+          versions,
+          folderId: row.folder_id || null,
+          isArchived: Boolean(row.is_archived || firstVer?.isArchived || row.archived_at),
+          archivedAt: row.archived_at || firstVer?.archivedAt || undefined,
+          archivedBy: row.archived_by || firstVer?.archivedBy || undefined,
+        };
+      });
+
+      const folders = (rawFolders || []).map((row: any) => ({
+        id: String(row.id),
+        name: row.name || 'Folder',
+        parentId: row.parent_id || null,
+        matterRef: row.matter_ref || undefined,
+        createdDate: row.created_date || new Date().toISOString().split('T')[0],
+        itemCount: Number(row.item_count || 0),
+      }));
+
+      const drafts = (rawDrafts || []).map((row: any) => ({
+        id: String(row.id),
+        title: row.title || 'Draft',
+        matterRef: row.matter_ref || '',
+        folderId: row.folder_id || undefined,
+        category: row.category || 'Pleading',
+        content: row.content || '',
+        author: row.author || 'Advocate',
+        lastModified: row.last_modified || new Date().toISOString(),
+        status: row.status || 'Draft',
+      }));
+
+      const onboardings = (rawOnboardings || []).map((row: any) => ({
+        id: String(row.id),
+        clientName: row.client_name || '',
+        clientType: row.client_type || 'Individual',
+        idOrRegNo: row.id_or_reg_no || '',
+        email: row.email || '',
+        phone: row.phone || '',
+        address: row.address || '',
+        matterType: row.matter_type || '',
+        assignedAdvocate: row.assigned_advocate || '',
+        retainerFeeKES: Number(row.retainer_fee_kes || 0),
+        status: row.status || 'Pending Review',
+        submittedDate: row.submitted_date || new Date().toISOString().split('T')[0],
+        notes: row.notes || undefined,
+      }));
+
+      const timeEntries = (rawTimeEntries || []).map((row: any) => ({
+        id: String(row.id),
+        matterId: row.matter_id || '',
+        matterRef: row.matter_ref || '',
+        advocateName: row.advocate_name || '',
+        date: row.date || new Date().toISOString().split('T')[0],
+        activityType: row.activity_type || 'Legal Research',
+        description: row.description || '',
+        durationMinutes: Number(row.duration_minutes || 0),
+        billable: Boolean(row.billable),
+        hourlyRateKES: Number(row.hourly_rate_kes || 0),
+        totalFeeKES: Number(row.total_fee_kes || 0),
+        billed: Boolean(row.billed),
+      }));
+
+      const leaveRequests = (rawLeaveRequests || []).map((row: any) => ({
+        id: String(row.id),
+        staffName: row.staff_name || '',
+        role: row.role || 'Advocate',
+        leaveType: row.leave_type || 'Annual Leave',
+        startDate: row.start_date || new Date().toISOString().split('T')[0],
+        endDate: row.end_date || new Date().toISOString().split('T')[0],
+        daysRequested: Number(row.days_requested || 1),
+        reason: row.reason || '',
+        reliefStaff: row.relief_staff || '',
+        status: row.status || 'Pending',
+        requestedOn: row.requested_on || new Date().toISOString().split('T')[0],
+        approvedBy: row.approved_by || undefined,
+      }));
+
+      const leaveBalances = (rawLeaveBalances || []).map((row: any) => ({
+        staffName: row.staff_name || '',
+        role: row.role || 'Advocate',
+        annualTotal: Number(row.annual_total || 21),
+        annualUsed: Number(row.annual_used || 0),
+        sickTotal: Number(row.sick_total || 14),
+        sickUsed: Number(row.sick_used || 0),
+        cleTotal: Number(row.cle_total || 7),
+        cleUsed: Number(row.cle_used || 0),
+      }));
+
+      const settingsRow = Array.isArray(rawChambersSettings) && rawChambersSettings.length > 0 ? rawChambersSettings[0] : null;
+      const chambersSettings = settingsRow
+        ? {
+            firmName: settingsRow.firm_name || 'Muthoni Ahago Advocates',
+            tagline: settingsRow.motto || 'Exceptional Legal Insight',
+            logoUrl: settingsRow.customization?.logoUrl || null,
+            lskFirmRegNo: settingsRow.lsk_registration_number || '',
+            kraPin: settingsRow.kra_pin || '',
+            physicalAddress: settingsRow.physical_address || '',
+            postalAddress: settingsRow.postal_address || '',
+            phone: settingsRow.official_phone || '',
+            email: settingsRow.official_email || '',
+            billingEmail: settingsRow.billing_email || '',
+            website: settingsRow.website || '',
+            managingPartner: settingsRow.senior_partner_name || '',
+            bankDetails: {
+              bankName: settingsRow.bank_name || '',
+              accountName: settingsRow.bank_account_name || '',
+              accountNumber: settingsRow.bank_account_number || '',
+              branch: settingsRow.bank_branch || '',
+              swiftCode: settingsRow.bank_swift_code || '',
+              paybillNumber: settingsRow.mpesa_paybill_number || '',
+            },
+            displayPreferences: {
+              defaultCurrency: settingsRow.default_currency || 'KES',
+              dateFormat: settingsRow.customization?.dateFormat || 'DD/MM/YYYY',
+            },
+            customization: settingsRow.customization || undefined,
+            lastSaved: settingsRow.updated_at || new Date().toISOString(),
+          }
+        : null;
+
       return res.json({
         success: true,
         matters: rawMatters !== null ? matters : null,
@@ -1475,6 +1717,14 @@ export function registerStaffAuthRoutes(app: Express): void {
         feeNotes: canBilling && rawFeeNotes !== null ? feeNotes : null,
         payments: canBilling && rawPayments !== null ? payments : null,
         quotes: canBilling && rawQuotes !== null ? quotes : null,
+        documents: rawDocuments !== null ? documents : null,
+        folders: rawFolders !== null ? folders : null,
+        drafts: rawDrafts !== null ? drafts : null,
+        onboardings: rawOnboardings !== null ? onboardings : null,
+        timeEntries: rawTimeEntries !== null ? timeEntries : null,
+        leaveRequests: rawLeaveRequests !== null ? leaveRequests : null,
+        leaveBalances: rawLeaveBalances !== null ? leaveBalances : null,
+        chambersSettings,
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to load workspace snapshot.' });

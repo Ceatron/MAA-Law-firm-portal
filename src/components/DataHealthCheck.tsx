@@ -15,7 +15,7 @@ import {
   UploadCloud,
   DownloadCloud,
 } from 'lucide-react';
-import { getSupabaseClient, isSupabaseConfigured, SUPABASE_URL } from '../utils/supabaseClient';
+import { getSupabaseClient, isSupabaseConfigured, getSupabaseUrl } from '../utils/supabaseClient';
 import { SupabaseMigrationService } from '../services/SupabaseMigrationService';
 import { syncAllChambersDataFromCloud } from '../utils/chambersDataStorage';
 import { Advocate } from '../types';
@@ -268,8 +268,8 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
               <span className={`h-2 w-2 rounded-full ${connectionStatus === 'connected' ? 'bg-emerald-500' : 'bg-rose-500'}`} />
               {connectionStatus === 'connected' ? 'Connected (Online)' : 'Unreachable'}
             </p>
-            <p className="mt-0.5 text-[11px] text-stone-500 truncate" title={SUPABASE_URL}>
-              {SUPABASE_URL ? SUPABASE_URL.replace('https://', '') : 'Not Configured'}
+            <p className="mt-0.5 text-[11px] text-stone-500 truncate" title={getSupabaseUrl()}>
+              {getSupabaseUrl() ? getSupabaseUrl().replace('https://', '') : 'Not Configured'}
             </p>
           </div>
 

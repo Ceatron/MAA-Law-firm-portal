@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CalendarDays,
   ShieldCheck,
@@ -26,8 +26,10 @@ import { Advocate } from '../../types';
 import {
   loadSavedLeaveRequests,
   saveStoredLeaveRequests,
+  saveStoredLeaveRequestsCache,
   loadSavedLeaveBalances,
   saveStoredLeaveBalances,
+  saveStoredLeaveBalancesCache,
   StoredLeaveRequest,
   StoredLeaveBalance,
 } from '../../utils/chambersDataStorage';
@@ -93,19 +95,45 @@ export const HRMView: React.FC<HRMViewProps> = ({ currentAdvocate }) => {
     return loadSavedLeaveBalances(defaultBalances) as LeaveBalance[];
   });
 
+  const skipNextReqsSyncRef = useRef(true);
+  const skipNextBalsSyncRef = useRef(true);
+
   // Cloud Hydration & Realtime Synchronization
   useEffect(() => {
     let isCancelled = false;
     const loadHrmCloudData = async () => {
-      if (!isSupabaseConfigured()) return;
       try {
-        const [cloudReqs, cloudBals] = await Promise.all([
-          ChambersCloudService.fetchLeaveRequests(),
-          ChambersCloudService.fetchLeaveBalances(),
-        ]);
+        let [cloudReqs, cloudBals] = isSupabaseConfigured()
+          ? await Promise.all([
+              ChambersCloudService.fetchLeaveRequests(),
+              ChambersCloudService.fetchLeaveBalances(),
+            ])
+          : [null, null];
+
+        const emptyOrNull = (arr: any[] | null | undefined) => !arr || arr.length === 0;
+        if (emptyOrNull(cloudReqs) || emptyOrNull(cloudBals)) {
+          const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer();
+          if (snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured) {
+            if (emptyOrNull(cloudReqs) && snapshot.leaveRequests != null) {
+              cloudReqs = snapshot.leaveRequests;
+            }
+            if (emptyOrNull(cloudBals) && snapshot.leaveBalances != null) {
+              cloudBals = snapshot.leaveBalances;
+            }
+          }
+        }
+
         if (isCancelled) return;
-        if (cloudReqs && cloudReqs.length > 0) setLeaveRequests(cloudReqs as LeaveRequest[]);
-        if (cloudBals && cloudBals.length > 0) setLeaveBalances(cloudBals as LeaveBalance[]);
+        if (cloudReqs != null) {
+          skipNextReqsSyncRef.current = true;
+          setLeaveRequests(cloudReqs as LeaveRequest[]);
+          saveStoredLeaveRequestsCache(cloudReqs);
+        }
+        if (cloudBals != null && cloudBals.length > 0) {
+          skipNextBalsSyncRef.current = true;
+          setLeaveBalances(cloudBals as LeaveBalance[]);
+          saveStoredLeaveBalancesCache(cloudBals);
+        }
       } catch (err) {
         console.warn('[HRMView] Direct cloud load error:', err);
       }
@@ -114,10 +142,16 @@ export const HRMView: React.FC<HRMViewProps> = ({ currentAdvocate }) => {
     loadHrmCloudData();
 
     const handleReqsUpdated = (e: any) => {
-      if (Array.isArray(e.detail)) setLeaveRequests(e.detail as LeaveRequest[]);
+      if (Array.isArray(e.detail)) {
+        skipNextReqsSyncRef.current = true;
+        setLeaveRequests(e.detail as LeaveRequest[]);
+      }
     };
     const handleBalsUpdated = (e: any) => {
-      if (Array.isArray(e.detail)) setLeaveBalances(e.detail as LeaveBalance[]);
+      if (Array.isArray(e.detail)) {
+        skipNextBalsSyncRef.current = true;
+        setLeaveBalances(e.detail as LeaveBalance[]);
+      }
     };
 
     window.addEventListener('chambers-leave-requests-updated', handleReqsUpdated);
@@ -130,12 +164,20 @@ export const HRMView: React.FC<HRMViewProps> = ({ currentAdvocate }) => {
     };
   }, []);
 
-  // Sync leave requests and balances to storage
+  // Sync local mutations of leave requests and balances to storage
   useEffect(() => {
+    if (skipNextReqsSyncRef.current) {
+      skipNextReqsSyncRef.current = false;
+      return;
+    }
     saveStoredLeaveRequests(leaveRequests as StoredLeaveRequest[]);
   }, [leaveRequests]);
 
   useEffect(() => {
+    if (skipNextBalsSyncRef.current) {
+      skipNextBalsSyncRef.current = false;
+      return;
+    }
     saveStoredLeaveBalances(leaveBalances as StoredLeaveBalance[]);
   }, [leaveBalances]);
 
