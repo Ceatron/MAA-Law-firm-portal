@@ -41,12 +41,13 @@ import {
   FeeNote,
 } from './types';
 import { LandingPage } from './components/LandingPage';
-import { loadStaffRoster, isSysAdminUser } from './utils/staffStorage';
+import { loadStaffRoster, isSysAdminUser, mergeRemoteStaffRoster } from './utils/staffStorage';
 import {
   getStoredAuthSession,
   saveAuthSession,
   clearAuthSession,
 } from './utils/authStorage';
+import { clearInMemoryAuthToken } from './utils/authTokenMemory';
 import {
   loadSavedMatters,
   saveStoredMatters,
@@ -215,6 +216,7 @@ export default function App() {
           saveAuthSession(matched, true);
         }
       } else if (event === 'SIGNED_OUT') {
+        clearInMemoryAuthToken();
         clearAuthSession();
         setIsAuthenticated(false);
       }
@@ -222,6 +224,36 @@ export default function App() {
 
     return () => {
       subscription.unsubscribe();
+    };
+  }, []);
+
+  // Sync remote staff roster on mount so staff emails stay updated across sessions
+  useEffect(() => {
+    let active = true;
+    const syncStaff = async () => {
+      try {
+        const res = await fetch('/api/staff/roster');
+        if (res.ok) {
+          const data = await res.json();
+          if (active && Array.isArray(data?.staff) && data.staff.length > 0) {
+            mergeRemoteStaffRoster(data.staff);
+          }
+        }
+      } catch {
+        // Ignore network errors
+      }
+      try {
+        const cloudStaff = await ChambersCloudService.fetchStaffUsers();
+        if (active && Array.isArray(cloudStaff) && cloudStaff.length > 0) {
+          mergeRemoteStaffRoster(cloudStaff);
+        }
+      } catch {
+        // Ignore cloud fetch errors
+      }
+    };
+    syncStaff();
+    return () => {
+      active = false;
     };
   }, []);
 
@@ -241,6 +273,7 @@ export default function App() {
         console.warn('[App] Supabase signOut notice:', err);
       }
     }
+    clearInMemoryAuthToken();
     clearAuthSession();
     setIsAuthenticated(false);
   };

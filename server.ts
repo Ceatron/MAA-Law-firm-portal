@@ -14,6 +14,7 @@ import {
   buildFirmBrandedHtml,
   isEmailSendingEnabled,
 } from "./server/emailService.ts";
+import { registerStaffAuthRoutes } from "./server/staffAuth.ts";
 
 async function startServer() {
   const app = express();
@@ -21,6 +22,9 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   app.use(express.json({ limit: "10mb" }));
+
+  // Staff Roster & Authentication Routes
+  registerStaffAuthRoutes(app);
 
   // API Routes
   app.post("/api/summarize", async (req, res) => {

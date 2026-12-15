@@ -2988,7 +2988,105 @@ export class ChambersCloudService {
       return { success: false, error: { message: (typeof err !== 'undefined' && err?.message) ? err.message : 'Database operation failed.' } };
     }
   }
+
+  // ==========================================================================
+  // STAFF USERS
+  // ==========================================================================
+  static async fetchStaffUsers(): Promise<Advocate[] | null> {
+    const supabase = getSupabaseClient();
+    if (!supabase || !isSupabaseConfigured()) return null;
+
+    try {
+      const { data, error } = await (supabase as any)
+        .from('staff_users')
+        .select('*')
+        .order('created_at', { ascending: true });
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchStaffUsers notice:', error.message);
+        return null;
+      }
+
+      return (data || []).map((row: any): Advocate => ({
+        id: String(row.id),
+        name: String(row.name || '').trim(),
+        title: String(row.title || row.role || 'Advocate'),
+        lskRollNo: row.lsk_roll_no || '',
+        avatar: row.avatar || '/avatars/african_lawyer.jpg',
+        email: String(row.email || '').trim().toLowerCase(),
+        phone: row.phone || '+254 700 000 000',
+        practiceArea: (row.practice_area as any) || 'Commercial Law',
+        activeCasesCount: Number(row.active_cases_count || 0),
+        billableHoursThisMonth: Number(row.billable_hours_this_month || 0),
+        billingRatePerHour: Number(row.billing_rate_per_hour || 0),
+        role: (row.role as any) || 'Advocate',
+        status: (row.status as any) || 'Active',
+        joinedDate: row.joined_date || row.created_at?.split('T')[0] || '2024-01-01',
+        isDeveloper: Boolean(row.is_developer),
+        isSystemAdmin: Boolean(row.is_system_admin),
+        permissions: row.permissions || {},
+      }));
+    } catch {
+      return null;
+    }
+  }
+
+  static async upsertStaffUser(staff: Advocate): Promise<CloudOperationResult> {
+    const supabase = getSupabaseClient();
+    if (!supabase || !isSupabaseConfigured()) {
+      return { success: false, error: { message: 'Supabase client is not configured or offline.' } };
+    }
+
+    try {
+      const payload = {
+        id: String(staff.id),
+        name: String(staff.name || '').trim(),
+        title: String(staff.title || staff.role || 'Advocate').trim(),
+        lsk_roll_no: staff.lskRollNo || null,
+        avatar: staff.avatar || '/avatars/african_lawyer.jpg',
+        email: String(staff.email || '').trim().toLowerCase(),
+        phone: staff.phone || null,
+        practice_area: staff.practiceArea || 'Commercial Law',
+        active_cases_count: Number(staff.activeCasesCount || 0),
+        billable_hours_this_month: Number(staff.billableHoursThisMonth || 0),
+        billing_rate_per_hour: Number(staff.billingRatePerHour || 0),
+        role: staff.role || 'Advocate',
+        status: staff.status || 'Active',
+        joined_date: staff.joinedDate || null,
+        is_developer: Boolean(staff.isDeveloper),
+        is_system_admin: Boolean(staff.isSystemAdmin),
+        permissions: staff.permissions || {},
+        updated_at: new Date().toISOString(),
+      };
+
+      const { error } = await (supabase as any).from('staff_users').upsert(payload, { onConflict: 'id' });
+      if (error) {
+        console.warn('[ChambersCloudService] upsertStaffUser failed:', error.message);
+        return { success: false, error: { message: error.message, code: error.code, details: error.details } };
+      }
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: { message: err?.message || 'Database operation failed.' } };
+    }
+  }
+
+  static async deleteStaffUser(staffId: string): Promise<CloudOperationResult> {
+    const supabase = getSupabaseClient();
+    if (!supabase || !isSupabaseConfigured()) {
+      return { success: false, error: { message: 'Supabase client is not configured or offline.' } };
+    }
+
+    try {
+      const { error } = await (supabase as any).from('staff_users').delete().eq('id', staffId);
+      if (error) {
+        console.warn('[ChambersCloudService] deleteStaffUser failed:', error.message);
+        return { success: false, error: { message: error.message, code: error.code, details: error.details } };
+      }
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: { message: err?.message || 'Database operation failed.' } };
+    }
+  }
 }
 
 export default ChambersCloudService;
-

@@ -15,6 +15,7 @@ import { updateStaffPasswordDirectly, loadStaffRoster } from '../utils/staffStor
 import { recordLoginAttempt } from '../utils/authAuditStorage';
 import { DraggableModal } from './common/DraggableModal';
 import { getSupabaseClient } from '../utils/supabaseClient';
+import { getInMemoryAuthToken } from '../utils/authTokenMemory';
 
 interface ChangePasswordModalProps {
   isOpen: boolean;
@@ -98,12 +99,12 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
 
     try {
       const supabase = getSupabaseClient();
-      let updatedInSupabase = false;
+      const cleanEmail = currentAdvocate.email.trim().toLowerCase();
 
       if (supabase) {
         // 1. Verify current credentials against Supabase Auth
         const { data: signInData, error: verifyError } = await supabase.auth.signInWithPassword({
-          email: currentAdvocate.email.toLowerCase(),
+          email: cleanEmail,
           password: currentPassword.trim(),
         });
 
@@ -116,24 +117,21 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
           if (updateError) {
             throw updateError;
           }
-          updatedInSupabase = true;
         } else {
-          // If not in Supabase Auth yet or verifyError occurred:
           // Verify current password against known roster password first
           if (currentPassword.trim() !== actualCurrentPass.trim()) {
             throw new Error('Current password is incorrect. Please verify and try again.');
           }
 
-          // Provision in Supabase Auth directly with the new password
-          const { data: signUpData, error: signUpError } = await supabase.auth.signUp({
-            email: currentAdvocate.email.toLowerCase(),
-            password: newPassword.trim(),
-          });
-
-          if (signUpError) {
-            throw new Error(signUpError.message || 'Failed to update cloud password in Supabase Auth.');
+          // Best-effort provision in Supabase Auth (never fail on email domain validation)
+          try {
+            await supabase.auth.signUp({
+              email: cleanEmail,
+              password: newPassword.trim(),
+            });
+          } catch {
+            // Ignore Supabase email confirmation / domain restrictions
           }
-          updatedInSupabase = true;
         }
       } else {
         if (currentPassword.trim() !== actualCurrentPass.trim()) {
@@ -141,8 +139,32 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         }
       }
 
+      // Sync password update to central server if session token is available
+      try {
+        let token = getInMemoryAuthToken();
+        if (!token && supabase) {
+          const { data } = await supabase.auth.getSession();
+          token = data?.session?.access_token || null;
+        }
+        if (token) {
+          await fetch('/api/auth/change-password', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              currentPassword: currentPassword.trim(),
+              newPassword: newPassword.trim(),
+            }),
+          });
+        }
+      } catch {
+        // Non-blocking server sync notice
+      }
+
       // Sync local roster for instant UI update
-      const res = updateStaffPasswordDirectly(currentAdvocate.email, newPassword.trim());
+      const res = updateStaffPasswordDirectly(cleanEmail, newPassword.trim());
 
       // Record audit
       recordLoginAttempt({

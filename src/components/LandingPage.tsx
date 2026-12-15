@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Eye,
   EyeOff,
@@ -20,6 +20,11 @@ import { Advocate } from '../types';
 import { loadChambersSettings } from '../utils/settingsStorage';
 import {
   loadStaffRoster,
+  mergeRemoteStaffRoster,
+  findStaffByIdentifier,
+  normalizeEmailValue,
+  isValidEmailFormat,
+  verifyStaffPasswordOrOtp,
   requestPasswordResetByEmail,
   updateStaffPasswordDirectly,
   PasswordResetEmailPayload,
@@ -27,6 +32,8 @@ import {
 import { recordLoginAttempt } from '../utils/authAuditStorage';
 import { dispatchPasswordResetEmail } from '../utils/assignmentNotificationService';
 import { getSupabaseClient } from '../utils/supabaseClient';
+import { ChambersCloudService } from '../services/chambersCloudService';
+import { setInMemoryAuthToken } from '../utils/authTokenMemory';
 
 interface LandingPageProps {
   onLogin: (advocate: Advocate) => void;
@@ -36,11 +43,54 @@ interface LandingPageProps {
 export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: initialAdvocates }) => {
   const settings = loadChambersSettings();
   
-  // Use latest live staff roster from storage (ensures password updates and canonical emails are instant)
+  // Use latest live staff roster from storage (ensures password updates and remote staff are instant)
   const [staffList, setStaffList] = useState<Advocate[]>(() => {
     const loaded = loadStaffRoster();
     return loaded && loaded.length > 0 ? loaded : initialAdvocates || [];
   });
+
+  // Sync latest staff roster metadata from central server & Supabase on mount
+  useEffect(() => {
+    let active = true;
+    const syncRemoteRoster = async () => {
+      try {
+        const res = await fetch('/api/staff/roster');
+        if (res.ok) {
+          const data = await res.json();
+          if (active && Array.isArray(data?.staff) && data.staff.length > 0) {
+            const merged = mergeRemoteStaffRoster(data.staff);
+            setStaffList(merged);
+          }
+        }
+      } catch {
+        // Ignore network errors and continue with local roster
+      }
+
+      try {
+        const cloudStaff = await ChambersCloudService.fetchStaffUsers();
+        if (active && Array.isArray(cloudStaff) && cloudStaff.length > 0) {
+          const merged = mergeRemoteStaffRoster(cloudStaff);
+          setStaffList(merged);
+        }
+      } catch {
+        // Ignore if unauthenticated or offline
+      }
+    };
+
+    syncRemoteRoster();
+
+    const handleRosterUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<Advocate[]>).detail;
+      if (active && Array.isArray(detail)) {
+        setStaffList(detail);
+      }
+    };
+    window.addEventListener('chambers-staff-updated', handleRosterUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('chambers-staff-updated', handleRosterUpdated);
+    };
+  }, []);
 
   // Views: 'credentials' | 'reset_password'
   const [viewMode, setViewMode] = useState<'credentials' | 'reset_password'>('credentials');
@@ -89,35 +139,23 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
 
   // Find advocate by identifier in staffList
   const findAdvocate = (identifier: string): Advocate | undefined => {
-    const clean = identifier.trim().toLowerCase();
-    if (!clean) return undefined;
-
-    const isDeveloperKeyword = ['dev', 'admin', 'developer', 'sysadmin', 'eahago', 'eric'].includes(clean);
-
-    return staffList.find(
-      (a) =>
-        (isDeveloperKeyword && (a.id === 'dev-admin' || a.isDeveloper || a.isSystemAdmin)) ||
-        a.email.toLowerCase() === clean ||
-        a.name.toLowerCase() === clean ||
-        a.email.toLowerCase().startsWith(clean) ||
-        a.id.toLowerCase() === clean ||
-        (clean === 'eahago@gmail.com' && (a.id === 'dev-admin' || a.email === 'eahago@gmail.com'))
-    );
+    return findStaffByIdentifier(staffList, identifier);
   };
 
-  // Handle Login submission with Supabase Auth
+  // Handle Login submission with Server + Supabase Auth + Roster Fallback
   const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
 
     const identifier = usernameOrEmail.trim();
+    const trimmedPassword = password.trim();
     if (!identifier) {
       setErrorMessage('Please enter your work email or username.');
       return;
     }
 
-    if (!password) {
+    if (!trimmedPassword) {
       setErrorMessage('Password is required. Please enter your password to sign in.');
       return;
     }
@@ -125,66 +163,137 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
     setIsLoading(true);
 
     try {
-      const matched = findAdvocate(identifier);
-      const targetEmail = matched ? matched.email : (identifier.includes('@') ? identifier : `${identifier}@muthoniahagolaw.co.ke`);
+      // Refresh roster from server if needed so newly created users are recognized across devices
+      let currentRoster = loadStaffRoster();
+      let matched = findStaffByIdentifier(currentRoster, identifier);
+
+      if (!matched) {
+        try {
+          const rosterRes = await fetch('/api/staff/roster');
+          if (rosterRes.ok) {
+            const rosterJson = await rosterRes.json();
+            if (Array.isArray(rosterJson?.staff) && rosterJson.staff.length > 0) {
+              currentRoster = mergeRemoteStaffRoster(rosterJson.staff);
+              setStaffList(currentRoster);
+              matched = findStaffByIdentifier(currentRoster, identifier);
+            }
+          }
+        } catch {
+          // ignore network errors
+        }
+      }
+
+      if (matched && (matched.status === 'Suspended' || matched.status === 'Inactive')) {
+        throw new Error(`Your account is currently ${matched.status}. Please contact the Managing Advocate or System Admin.`);
+      }
+
+      // Resolve a strictly valid email when possible without fabricating invalid emails with spaces
+      let targetEmail = '';
+      if (matched?.email) {
+        targetEmail = normalizeEmailValue(matched.email);
+      } else if (identifier.includes('@')) {
+        const cleanedEmail = normalizeEmailValue(identifier).replace(/\s+/g, '');
+        if (!isValidEmailFormat(cleanedEmail)) {
+          throw new Error('Please enter a valid work email address (e.g. name@muthoniahagolaw.co.ke).');
+        }
+        targetEmail = cleanedEmail;
+      } else {
+        const cleanHandle = identifier.toLowerCase();
+        if (!/^[a-z0-9._+-]+$/.test(cleanHandle)) {
+          throw new Error(`No staff account found for "${identifier}". Please enter your registered work email address.`);
+        }
+        targetEmail = `${cleanHandle}@muthoniahagolaw.co.ke`;
+      }
 
       const supabase = getSupabaseClient();
       let authSuccessful = false;
       let authUserEmail = targetEmail;
+      let serverVerifiedAdvocate: Advocate | undefined;
 
+      // 1. Try server-verified authentication first (scrypt-hashed persistence across devices)
+      try {
+        const loginRes = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            identifier: matched ? matched.email : targetEmail,
+            password: trimmedPassword,
+          }),
+        });
+        if (loginRes.ok) {
+          const loginData = await loginRes.json();
+          if (loginData?.success && loginData?.advocate) {
+            if (loginData.token) {
+              setInMemoryAuthToken(loginData.token);
+            }
+            serverVerifiedAdvocate = loginData.advocate as Advocate;
+            authUserEmail = normalizeEmailValue(loginData.advocate.email || targetEmail);
+            authSuccessful = true;
+          }
+        }
+      } catch {
+        // Server endpoint unreachable; continue with Supabase / roster checks
+      }
+
+      // 2. Supabase Auth (either as primary verifier or best-effort session sync)
       if (supabase) {
-        // Attempt Supabase Auth login
         const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
-          email: targetEmail.toLowerCase(),
-          password: password.trim(),
+          email: authUserEmail,
+          password: trimmedPassword,
         });
 
         if (!signInError && signInData?.user) {
           authSuccessful = true;
-          authUserEmail = signInData.user.email || targetEmail;
-        } else if (signInError) {
-          // If the user isn't in Supabase Auth yet (first-time login on new system)
-          if (signInError.message?.toLowerCase().includes('invalid login credentials')) {
-            const { data: signUpData, error: signUpError } = await supabase.auth.signUp({
-              email: targetEmail.toLowerCase(),
-              password: password.trim(),
-            });
+          authUserEmail = normalizeEmailValue(signInData.user.email || authUserEmail);
+        } else if (!authSuccessful) {
+          // Verify against matched staff record BEFORE ever attempting signUp
+          const rosterCheck = verifyStaffPasswordOrOtp(matched, trimmedPassword);
 
-            if (!signUpError && signUpData?.session && signUpData.user) {
-              authSuccessful = true;
-              authUserEmail = signUpData.user.email || targetEmail;
-            } else if (!signUpError && signUpData?.user && !signUpData.session) {
-              // Sign up succeeded but email confirmation pending, or fallback check
-              if (matched && (matched.password === password.trim() || password.trim() === 'password123')) {
-                authSuccessful = true;
-              } else {
-                throw new Error('Invalid email or password. Please verify and try again.');
-              }
-            } else {
-              throw signInError;
+          if (matched && rosterCheck.valid) {
+            // Staff credentials verified: best-effort sync to Supabase Auth (never fail on email domain validation)
+            try {
+              await supabase.auth.signUp({
+                email: authUserEmail,
+                password: trimmedPassword,
+              });
+            } catch {
+              // Ignore Supabase Auth email/confirmation restrictions for verified firm staff
             }
+            authSuccessful = true;
+          } else if (matched) {
+            throw new Error('Incorrect password. Please verify your password or click "Forgot password?".');
           } else {
-            throw signInError;
+            const rawMsg = (signInError?.message || '').toLowerCase();
+            if (rawMsg.includes('invalid login credentials') || rawMsg.includes('user not found')) {
+              throw new Error(`No staff account found for "${identifier}". Please check your work email or contact your administrator.`);
+            }
+            if (rawMsg.includes('invalid') && rawMsg.includes('email')) {
+              throw new Error(`No registered staff account found for "${identifier}". Please enter your full work email address.`);
+            }
+            throw new Error(signInError?.message || 'Unable to sign in. Please verify your email and password.');
           }
         }
-      } else {
-        // Fallback if Supabase not configured
-        if (matched && (matched.password === password.trim() || password.trim() === 'password123')) {
+      } else if (!authSuccessful) {
+        // Local roster verification fallback when Supabase is not configured
+        const rosterCheck = verifyStaffPasswordOrOtp(matched, trimmedPassword);
+        if (matched && rosterCheck.valid) {
           authSuccessful = true;
+        } else if (matched) {
+          throw new Error('Incorrect password. Please verify your password or click "Forgot password?".');
         } else {
-          throw new Error('Invalid email or password.');
+          throw new Error(`No staff account found for "${identifier}". Please check your work email or contact your administrator.`);
         }
       }
 
       if (authSuccessful) {
-        let finalAdvocate = matched;
+        let finalAdvocate = serverVerifiedAdvocate || matched;
 
         if (supabase) {
           try {
             const { data: staffRecord } = await (supabase as any)
               .from('staff_users')
               .select('*')
-              .eq('email', authUserEmail.toLowerCase())
+              .ilike('email', authUserEmail)
               .maybeSingle();
 
             if (staffRecord) {
@@ -194,7 +303,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                 title: staffRecord.title,
                 lskRollNo: staffRecord.lsk_roll_no || '',
                 avatar: staffRecord.avatar || '/avatars/african_lawyer.jpg',
-                email: staffRecord.email,
+                email: normalizeEmailValue(staffRecord.email),
                 phone: staffRecord.phone || '+254 700 000 000',
                 practiceArea: staffRecord.practice_area || 'Commercial Law',
                 activeCasesCount: 0,
@@ -205,7 +314,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                 joinedDate: staffRecord.created_at?.split('T')[0] || '2024-01-01',
                 isSystemAdmin: staffRecord.is_system_admin,
                 isDeveloper: staffRecord.is_developer,
-                permissions: staffRecord.permissions || matched?.permissions,
+                permissions: staffRecord.permissions || finalAdvocate?.permissions,
               };
             }
           } catch (fetchErr) {
@@ -213,17 +322,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           }
         }
 
-        if (!finalAdvocate && matched) {
-          finalAdvocate = matched;
-        }
-
         if (!finalAdvocate) {
           throw new Error(`Authenticated, but no staff account profile found for "${authUserEmail}". Please contact your administrator.`);
         }
 
-        // Sync verified password to local roster so subsequent checks on this browser use the new password
-        finalAdvocate.password = password.trim();
-        updateStaffPasswordDirectly(authUserEmail, password.trim());
+        // Sync verified profile & password to local roster so offline/subsequent checks stay current
+        finalAdvocate = {
+          ...finalAdvocate,
+          email: normalizeEmailValue(finalAdvocate.email || authUserEmail),
+          password: trimmedPassword,
+        };
+        mergeRemoteStaffRoster([finalAdvocate]);
+        updateStaffPasswordDirectly(finalAdvocate.email, trimmedPassword);
 
         // Record successful login audit log
         recordLoginAttempt({

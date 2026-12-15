@@ -43,9 +43,13 @@ import {
   deleteStaffMember,
   resetStaffMemberPassword,
   generateStaffMemberOtp,
-  resetStaffToDefaults,
+  normalizeEmailValue,
+  isValidEmailFormat,
 } from '../../utils/staffStorage';
 import { LoginAuditLogViewer } from '../LoginAuditLogViewer';
+import { ChambersCloudService } from '../../services/chambersCloudService';
+import { getInMemoryAuthToken } from '../../utils/authTokenMemory';
+import { getSupabaseClient } from '../../utils/supabaseClient';
 
 interface TeamViewProps {
   currentAdvocate?: Advocate;
@@ -218,6 +222,62 @@ export const TeamView: React.FC<TeamViewProps> = ({
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3500);
+  };
+
+  const getActiveBearerToken = async (): Promise<string | null> => {
+    const mem = getInMemoryAuthToken();
+    if (mem) return mem;
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const { data } = await supabase.auth.getSession();
+        return data?.session?.access_token || null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const syncStaffRecordToServer = async (
+    staff: Advocate,
+    options?: { password?: string; otp?: string; otpExpiresAt?: string }
+  ) => {
+    ChambersCloudService.upsertStaffUser(staff).catch(() => {});
+    try {
+      const token = await getActiveBearerToken();
+      if (!token) return;
+      const { password: _p, activeOtp: _o, ...safeStaff } = staff;
+      await fetch('/api/staff/upsert', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          staff: safeStaff,
+          password: options?.password,
+          otp: options?.otp,
+          otpExpiresAt: options?.otpExpiresAt,
+        }),
+      });
+    } catch {
+      // Non-blocking sync
+    }
+  };
+
+  const deleteStaffRecordFromServer = async (staffId: string) => {
+    ChambersCloudService.deleteStaffUser(staffId).catch(() => {});
+    try {
+      const token = await getActiveBearerToken();
+      if (!token) return;
+      await fetch(`/api/staff/${encodeURIComponent(staffId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      // Non-blocking sync
+    }
   };
 
   const copyToClipboard = (text: string, id: string) => {
@@ -404,20 +464,22 @@ export const TeamView: React.FC<TeamViewProps> = ({
   const handleSaveNewStaff = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.name.trim()) {
-      alert('Please provide the full legal name.');
+      showToast('Please provide the full legal name.');
       return;
     }
-    if (!formData.email.trim()) {
-      alert('Please provide an email address.');
+    const cleanEmail = normalizeEmailValue(formData.email);
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
+      showToast('Please provide a valid email address (e.g. name@muthoniahagolaw.co.ke).');
       return;
     }
 
+    const initialPassword = formData.password?.trim() || 'TemporaryPass2026!';
     const newStaff = addStaffMember({
       name: formData.name.trim(),
       title: formData.title.trim() || `${formData.role} - Muthoni & Ahago Firm Workspace`,
       role: formData.role,
       lskRollNo: formData.lskRollNo.trim() || 'REG/PENDING',
-      email: formData.email.trim(),
+      email: cleanEmail,
       phone: formData.phone.trim() || '+254 700 000 000',
       practiceArea: formData.practiceArea,
       billingRatePerHour: 0,
@@ -425,10 +487,12 @@ export const TeamView: React.FC<TeamViewProps> = ({
       billableHoursThisMonth: 0,
       avatar: formData.avatar || AFRICAN_STAFF_AVATAR_PRESETS[0].url,
       status: formData.status,
-      password: formData.password || 'TemporaryPass2026!',
+      password: initialPassword,
       permissions: formData.permissions,
       isSystemAdmin: formData.role === 'System Admin',
     });
+
+    syncStaffRecordToServer(newStaff, { password: initialPassword });
 
     const updated = loadVisibleStaffRoster();
     setRoster(updated);
@@ -443,27 +507,34 @@ export const TeamView: React.FC<TeamViewProps> = ({
     if (!editingStaff) return;
 
     if (!formData.name.trim()) {
-      alert('Please provide the full legal name.');
+      showToast('Please provide the full legal name.');
+      return;
+    }
+    const cleanEmail = normalizeEmailValue(formData.email);
+    if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
+      showToast('Please provide a valid email address.');
       return;
     }
 
+    const trimmedPass = formData.password?.trim();
     const updated = updateStaffMember(editingStaff.id, {
       name: formData.name.trim(),
       title: formData.title.trim(),
       role: formData.role,
       lskRollNo: formData.lskRollNo.trim(),
-      email: formData.email.trim(),
+      email: cleanEmail,
       phone: formData.phone.trim(),
       practiceArea: formData.practiceArea,
       billingRatePerHour: 0,
       status: formData.status,
       avatar: formData.avatar,
       permissions: formData.permissions,
-      ...(formData.password ? { password: formData.password } : {}),
+      ...(trimmedPass ? { password: trimmedPass } : {}),
       isSystemAdmin: formData.role === 'System Admin',
     });
 
     if (updated) {
+      syncStaffRecordToServer(updated, trimmedPass ? { password: trimmedPass } : undefined);
       const refreshed = loadVisibleStaffRoster();
       setRoster(refreshed);
       if (onUpdateAdvocates) onUpdateAdvocates(loadStaffRoster());
@@ -477,19 +548,20 @@ export const TeamView: React.FC<TeamViewProps> = ({
     if (!deleteCandidate) return;
 
     if (deleteCandidate.id === 'dev-admin') {
-      alert('Cannot delete the primary System Administrator superuser account.');
+      showToast('Cannot delete the primary System Administrator superuser account.');
       setDeleteCandidate(null);
       return;
     }
 
     if (currentAdvocate && currentAdvocate.id === deleteCandidate.id) {
-      alert('You cannot delete your own active logged-in session account.');
+      showToast('You cannot delete your own active logged-in session account.');
       setDeleteCandidate(null);
       return;
     }
 
     const success = deleteStaffMember(deleteCandidate.id);
     if (success) {
+      deleteStaffRecordFromServer(deleteCandidate.id);
       const refreshed = loadVisibleStaffRoster();
       setRoster(refreshed);
       if (onUpdateAdvocates) onUpdateAdvocates(loadStaffRoster());
@@ -503,11 +575,12 @@ export const TeamView: React.FC<TeamViewProps> = ({
   // Handle Password Reset (Direct Password)
   const handleExecutePasswordReset = (staff: Advocate, customPass?: string) => {
     if (!canResetPasswords) {
-      alert('Unauthorized: Password resets are restricted to Managing Advocates and System Administrators.');
+      showToast('Unauthorized: Password resets are restricted to Managing Advocates and System Administrators.');
       return;
     }
     const res = resetStaffMemberPassword(staff.id, customPass);
-    if (res.success && res.tempPassword) {
+    if (res.success && res.tempPassword && res.staff) {
+      syncStaffRecordToServer(res.staff, { password: res.tempPassword });
       setTempPasswordResult({
         userName: staff.name,
         tempPass: res.tempPassword,
@@ -525,11 +598,15 @@ export const TeamView: React.FC<TeamViewProps> = ({
   // Handle Password Reset (OTP Sent to Email)
   const handleExecuteOtpReset = (staff: Advocate) => {
     if (!canResetPasswords) {
-      alert('Unauthorized: Password resets are restricted to Managing Advocates and System Administrators.');
+      showToast('Unauthorized: Password resets are restricted to Managing Advocates and System Administrators.');
       return;
     }
     const res = generateStaffMemberOtp(staff.email);
-    if (res.success && res.otp) {
+    if (res.success && res.otp && res.staff) {
+      syncStaffRecordToServer(res.staff, {
+        otp: res.otp,
+        otpExpiresAt: res.staff.activeOtp?.expiresAt,
+      });
       setTempPasswordResult({
         userName: staff.name,
         tempPass: res.otp,

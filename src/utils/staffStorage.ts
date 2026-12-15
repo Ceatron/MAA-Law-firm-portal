@@ -180,14 +180,107 @@ const EMAIL_CANONICAL_MAP: Record<string, string> = {
   'staff-om-1': 'phylis@muthoniahagolaw.co.ke',
 };
 
+export const normalizeEmailValue = (email?: string | null): string => {
+  return (email || '').trim().toLowerCase();
+};
+
+export const isValidEmailFormat = (email: string): boolean => {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+};
+
+/**
+ * Matches an advocate/staff member by email, ID, full name, title-less name,
+ * email username/local-part, or unambiguous name token.
+ */
+export const findStaffByIdentifier = (roster: Advocate[], identifier: string): Advocate | undefined => {
+  const clean = identifier.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!clean || !Array.isArray(roster) || roster.length === 0) return undefined;
+
+  const isDeveloperKeyword = ['dev', 'admin', 'developer', 'sysadmin', 'eahago', 'eric'].includes(clean);
+  if (isDeveloperKeyword) {
+    const devMatch = roster.find(
+      (a) => a.id === 'dev-admin' || Boolean(a.isDeveloper) || Boolean(a.isSystemAdmin)
+    );
+    if (devMatch) return devMatch;
+  }
+
+  // 1. Exact email match (case-insensitive, trimmed)
+  const exactEmail = roster.find((a) => normalizeEmailValue(a.email) === clean);
+  if (exactEmail) return exactEmail;
+
+  // 2. Exact ID match
+  const exactId = roster.find((a) => (a.id || '').trim().toLowerCase() === clean);
+  if (exactId) return exactId;
+
+  // 3. Exact name match (with or without leading "adv." / "adv " honorific)
+  const stripHonorific = (val: string) =>
+    val.toLowerCase().replace(/\./g, '').replace(/^adv\s+/, '').replace(/\s+/g, ' ').trim();
+  const cleanStripped = stripHonorific(clean);
+
+  const exactName = roster.find((a) => {
+    const rawName = (a.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return rawName === clean || stripHonorific(rawName) === cleanStripped;
+  });
+  if (exactName) return exactName;
+
+  // 4. Exact email local-part match (when identifier has no '@')
+  if (!clean.includes('@')) {
+    const localPartMatches = roster.filter((a) => {
+      const email = normalizeEmailValue(a.email);
+      const localPart = email.split('@')[0] || '';
+      return localPart === clean;
+    });
+    if (localPartMatches.length === 1) return localPartMatches[0];
+  }
+
+  // 5. Unique name word / token match (e.g. "costa", "kimathi", "moraa", "khasabuli", "adhiambo", "irungu")
+  if (!clean.includes('@') && cleanStripped.length >= 3) {
+    const tokenMatches = roster.filter((a) => {
+      const words = stripHonorific(a.name || '').split(' ').filter(Boolean);
+      return words.some((w) => w === cleanStripped || (cleanStripped.length >= 4 && w.startsWith(cleanStripped)));
+    });
+    if (tokenMatches.length === 1) return tokenMatches[0];
+  }
+
+  return undefined;
+};
+
+export const verifyStaffPasswordOrOtp = (
+  staff: Advocate | undefined,
+  inputPassword: string
+): { valid: boolean; viaOtp?: boolean; reason?: string } => {
+  if (!staff) return { valid: false, reason: 'Account not found' };
+  const candidate = inputPassword.trim();
+  if (!candidate) return { valid: false, reason: 'Password is required' };
+
+  if (staff.password && candidate === staff.password.trim()) {
+    return { valid: true };
+  }
+
+  // Fallback for seeded accounts that haven't had a password set yet
+  if (!staff.password && candidate === 'password123') {
+    return { valid: true };
+  }
+
+  // Check active unexpired 6-digit OTP issued by Managing Advocate / System Admin
+  if (staff.activeOtp?.code && staff.activeOtp.expiresAt) {
+    const notExpired = new Date(staff.activeOtp.expiresAt).getTime() >= Date.now();
+    if (notExpired && candidate === staff.activeOtp.code.trim()) {
+      return { valid: true, viaOtp: true };
+    }
+  }
+
+  return { valid: false, reason: 'Incorrect password' };
+};
+
 export const isSysAdminUser = (adv: Advocate | null | undefined): boolean => {
   if (!adv) return false;
   return (
     adv.id === 'dev-admin' ||
     Boolean(adv.isDeveloper) ||
     adv.role === 'System Admin' ||
-    adv.email?.toLowerCase() === 'eahago@gmail.com' ||
-    adv.name?.toLowerCase() === 'eric' ||
+    normalizeEmailValue(adv.email) === 'eahago@gmail.com' ||
+    adv.name?.trim().toLowerCase() === 'eric' ||
     adv.title?.toLowerCase().includes('sys admin') ||
     adv.title?.toLowerCase().includes('system administrator')
   );
@@ -199,22 +292,23 @@ export const loadStaffRoster = (): Advocate[] => {
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        // Normalize canonical emails and upgrade any legacy photo avatars to African cartoon avatars
+        // Normalize missing canonical emails without overwriting explicitly updated staff emails
         const normalized: Advocate[] = parsed.map((m: Advocate): Advocate => {
           const cleanRollNo = (m.lskRollNo === 'SYS/ADM/001' || m.lskRollNo?.includes('SYS/ADM')) ? '' : (m.lskRollNo || '');
           const cleanAvatar =
             (!m.avatar || m.avatar.includes('images.unsplash.com') || (m.id === 'adv-1' && m.avatar === '/avatars/african_lawyer.jpg'))
               ? (DEFAULT_CARTOON_AVATARS[m.id] || '/avatars/african_lawyer.jpg')
               : m.avatar;
+          const preservedEmail = normalizeEmailValue(m.email) || EMAIL_CANONICAL_MAP[m.id] || '';
 
-          if (m.id === 'dev-admin' || m.email === 'eahago@gmail.com') {
+          if (m.id === 'dev-admin' || normalizeEmailValue(m.email) === 'eahago@gmail.com') {
             return {
               ...m,
-              name: 'Eric',
-              email: 'eahago@gmail.com',
+              name: m.name?.trim() || 'Eric',
+              email: preservedEmail || 'eahago@gmail.com',
               avatar: cleanAvatar,
               role: 'System Admin' as UserRole,
-              title: 'Sys Admin & Technical Lead',
+              title: m.title || 'Sys Admin & Technical Lead',
               lskRollNo: '',
               isSystemAdmin: true,
               isDeveloper: true,
@@ -224,33 +318,27 @@ export const loadStaffRoster = (): Advocate[] => {
           if (m.id === 'adv-1') {
             return {
               ...m,
+              name: m.name?.trim() || 'Adv. Costa Kimathi',
               avatar: cleanAvatar,
               lskRollNo: cleanRollNo,
               isSystemAdmin: false,
               role: 'Managing Advocate',
-              email: EMAIL_CANONICAL_MAP[m.id],
-              password: m.password || 'password123',
-            };
-          }
-          if (EMAIL_CANONICAL_MAP[m.id]) {
-            return {
-              ...m,
-              avatar: cleanAvatar,
-              lskRollNo: cleanRollNo,
-              email: EMAIL_CANONICAL_MAP[m.id],
+              email: preservedEmail,
               password: m.password || 'password123',
             };
           }
           return {
             ...m,
+            name: (m.name || '').trim(),
             avatar: cleanAvatar,
             lskRollNo: cleanRollNo,
+            email: preservedEmail,
             password: m.password || 'password123',
           };
         });
 
         // Ensure dev-admin Eric exists in full auth roster
-        if (!normalized.some((m: Advocate) => m.id === 'dev-admin' || m.email === 'eahago@gmail.com')) {
+        if (!normalized.some((m: Advocate) => m.id === 'dev-admin' || normalizeEmailValue(m.email) === 'eahago@gmail.com')) {
           normalized.unshift(SYS_ADMIN_ACCOUNT);
         }
 
@@ -279,6 +367,59 @@ export const saveStaffRoster = (roster: Advocate[]): void => {
   }
 };
 
+/**
+ * Merges staff profiles fetched from Supabase staff_users or the central server
+ * into the local roster while preserving locally stored credentials if remote omits them.
+ */
+export const mergeRemoteStaffRoster = (remoteStaff: Advocate[]): Advocate[] => {
+  if (!Array.isArray(remoteStaff) || remoteStaff.length === 0) {
+    return loadStaffRoster();
+  }
+
+  const localRoster = loadStaffRoster();
+  const mergedMap = new Map<string, Advocate>();
+
+  for (const local of localRoster) {
+    mergedMap.set(local.id, local);
+  }
+
+  for (const remote of remoteStaff) {
+    if (!remote || !remote.id) continue;
+    const cleanEmail = normalizeEmailValue(remote.email);
+    const existing =
+      mergedMap.get(remote.id) ||
+      Array.from(mergedMap.values()).find((x) => cleanEmail && normalizeEmailValue(x.email) === cleanEmail);
+
+    if (existing) {
+      mergedMap.set(existing.id, {
+        ...existing,
+        ...remote,
+        id: existing.id,
+        email: cleanEmail || existing.email,
+        name: (remote.name || existing.name || '').trim(),
+        password: remote.password || existing.password,
+        activeOtp: remote.activeOtp || existing.activeOtp,
+        permissions: {
+          ...(existing.permissions || {}),
+          ...(remote.permissions || {}),
+        },
+      });
+    } else if (cleanEmail) {
+      mergedMap.set(remote.id, {
+        ...remote,
+        email: cleanEmail,
+        name: (remote.name || '').trim(),
+        avatar: remote.avatar || '/avatars/african_lawyer.jpg',
+        status: remote.status || 'Active',
+      });
+    }
+  }
+
+  const merged = Array.from(mergedMap.values());
+  saveStaffRoster(merged);
+  return merged;
+};
+
 export const addStaffMember = (
   staffData: Omit<Advocate, 'id'> & { id?: string }
 ): Advocate => {
@@ -302,6 +443,8 @@ export const addStaffMember = (
   const newMember: Advocate = {
     ...staffData,
     id,
+    name: (staffData.name || '').trim(),
+    email: normalizeEmailValue(staffData.email),
     avatar:
       staffData.avatar && !staffData.avatar.includes('images.unsplash.com')
         ? staffData.avatar
@@ -332,6 +475,8 @@ export const updateStaffMember = (
   const updatedMember: Advocate = {
     ...existing,
     ...updates,
+    name: updates.name !== undefined ? updates.name.trim() : existing.name,
+    email: updates.email !== undefined ? normalizeEmailValue(updates.email) : existing.email,
     permissions: {
       ...existing.permissions,
       ...(updates.permissions || {}),
@@ -376,13 +521,7 @@ export const generateStaffMemberOtp = (
   emailOrId: string
 ): { success: boolean; otp?: string; staff?: Advocate; message?: string } => {
   const currentRoster = loadStaffRoster();
-  const cleanKey = emailOrId.trim().toLowerCase();
-  const member = currentRoster.find(
-    (s) =>
-      s.id.toLowerCase() === cleanKey ||
-      s.email.toLowerCase() === cleanKey ||
-      s.name.toLowerCase() === cleanKey
-  );
+  const member = findStaffByIdentifier(currentRoster, emailOrId);
 
   if (!member) {
     return { success: false, message: `No active account found for ${emailOrId}` };
@@ -411,13 +550,7 @@ export const verifyStaffMemberOtp = (
   otp: string
 ): { success: boolean; staff?: Advocate; message?: string } => {
   const currentRoster = loadStaffRoster();
-  const cleanKey = emailOrId.trim().toLowerCase();
-  const member = currentRoster.find(
-    (s) =>
-      s.id.toLowerCase() === cleanKey ||
-      s.email.toLowerCase() === cleanKey ||
-      s.name.toLowerCase() === cleanKey
-  );
+  const member = findStaffByIdentifier(currentRoster, emailOrId);
 
   if (!member) {
     return { success: false, message: 'User profile not found.' };
@@ -448,18 +581,7 @@ export const updateStaffPasswordDirectly = (
   newPassword: string
 ): { success: boolean; staff?: Advocate; message?: string } => {
   const currentRoster = loadStaffRoster();
-  const cleanKey = emailOrUsername.trim().toLowerCase();
-  const isDeveloperKeyword = ['dev', 'admin', 'developer', 'sysadmin', 'eahago', 'eric'].includes(cleanKey);
-
-  const member = currentRoster.find(
-    (s) =>
-      (isDeveloperKeyword && (s.id === 'dev-admin' || s.isDeveloper || s.isSystemAdmin)) ||
-      s.id.toLowerCase() === cleanKey ||
-      s.email.toLowerCase() === cleanKey ||
-      s.name.toLowerCase() === cleanKey ||
-      s.email.toLowerCase().startsWith(cleanKey) ||
-      (cleanKey === 'eahago@gmail.com' && (s.id === 'dev-admin' || s.email === 'eahago@gmail.com'))
-  );
+  const member = findStaffByIdentifier(currentRoster, emailOrUsername);
 
   if (!member) {
     return { success: false, message: `No registered account found for "${emailOrUsername}".` };
@@ -497,18 +619,7 @@ export const requestPasswordResetByEmail = (
   emailOrUsername: string
 ): { success: boolean; staff?: Advocate; newPassword?: string; emailPayload?: PasswordResetEmailPayload; message?: string } => {
   const currentRoster = loadStaffRoster();
-  const cleanKey = emailOrUsername.trim().toLowerCase();
-  const isDeveloperKeyword = ['dev', 'admin', 'developer', 'sysadmin', 'eahago', 'eric'].includes(cleanKey);
-
-  const member = currentRoster.find(
-    (s) =>
-      (isDeveloperKeyword && (s.id === 'dev-admin' || s.isDeveloper || s.isSystemAdmin)) ||
-      s.email.toLowerCase() === cleanKey ||
-      s.name.toLowerCase() === cleanKey ||
-      s.id.toLowerCase() === cleanKey ||
-      s.email.toLowerCase().startsWith(cleanKey) ||
-      (cleanKey === 'eahago@gmail.com' && (s.id === 'dev-admin' || s.email === 'eahago@gmail.com'))
-  );
+  const member = findStaffByIdentifier(currentRoster, emailOrUsername);
 
   if (!member) {
     return {
