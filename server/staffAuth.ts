@@ -952,4 +952,300 @@ export function registerStaffAuthRoutes(app: Express): void {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to delete matter.' });
     }
   });
+
+  app.get('/api/chambers/workspace-snapshot', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!caller) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({
+          success: false,
+          configured: false,
+          error: 'Server database connection is not configured.',
+        });
+      }
+
+      const canViewAll = canServerViewAllMatters(caller);
+      const roleLower = (caller.role || '').toLowerCase();
+      const canBilling = Boolean(
+        canViewAll ||
+          roleLower === 'office manager' ||
+          caller.permissions?.canEditBilling ||
+          caller.permissions?.canViewFinancialInsights
+      );
+
+      const safeSelect = async (table: string) => {
+        try {
+          const { data, error } = await supabase.from(table).select('*');
+          if (error) return null;
+          return data || [];
+        } catch {
+          return null;
+        }
+      };
+
+      const [
+        rawMatters,
+        rawClients,
+        rawTasks,
+        rawDeadlines,
+        rawActivities,
+        rawNotifications,
+        rawFeeNotes,
+        rawPayments,
+        rawQuotes,
+      ] = await Promise.all([
+        safeSelect('matters'),
+        safeSelect('clients'),
+        safeSelect('tasks'),
+        safeSelect('deadlines'),
+        safeSelect('activities'),
+        safeSelect('notifications'),
+        canBilling ? safeSelect('fee_notes') : Promise.resolve([]),
+        canBilling ? safeSelect('payments') : Promise.resolve([]),
+        canBilling ? safeSelect('quotations') : Promise.resolve([]),
+      ]);
+
+      const mattersAll = (rawMatters || [])
+        .map(mapServerMatterRow)
+        .filter((m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !String(m.referenceNumber || '').includes('735'));
+
+      const tasksAll = (rawTasks || []).map((row: any) => ({
+        id: String(row.id),
+        title: row.title || 'Untitled Task',
+        description: row.description || '',
+        matterId: row.matter_id || '',
+        matterRef: row.matter_ref || '',
+        clientName: row.client_name || '',
+        assignedTo: row.assigned_to || '',
+        assignedToId: row.assigned_to_id || undefined,
+        assignedToEmail: row.assigned_to_email || undefined,
+        createdBy: row.created_by || '',
+        createdById: row.created_by_id || undefined,
+        dueDate: row.due_date || '',
+        startDate: row.start_date || '',
+        priority: row.priority || 'Medium',
+        status: row.status || 'Not Started',
+        estimatedHours: Number(row.estimated_hours || 0),
+        actualHours: Number(row.actual_hours || 0),
+        subtasks: Array.isArray(row.subtasks) ? row.subtasks : [],
+        commentsCount: Number(row.comments_count || 0),
+      }));
+
+      const assignedMatterIds = new Set<string>();
+      for (const t of tasksAll) {
+        const isMine =
+          (t.assignedToId && t.assignedToId === caller.id) ||
+          (t.createdById && t.createdById === caller.id) ||
+          (t.assignedToEmail && normalizeEmail(t.assignedToEmail) === normalizeEmail(caller.email)) ||
+          serverNamesMatch(t.assignedTo, caller.name) ||
+          serverNamesMatch(t.createdBy, caller.name);
+        if (isMine && t.matterId) {
+          assignedMatterIds.add(String(t.matterId));
+        }
+      }
+
+      const matters = canViewAll
+        ? mattersAll
+        : mattersAll.filter(
+            (m) =>
+              m.responsibleAdvocateId === caller.id ||
+              m.createdByAdvocateId === caller.id ||
+              serverNamesMatch(m.responsibleAdvocateName, caller.name) ||
+              serverNamesMatch(m.createdByName, caller.name) ||
+              assignedMatterIds.has(m.id)
+          );
+
+      const visibleMatterIds = new Set(matters.map((m) => m.id));
+      const tasks = canViewAll
+        ? tasksAll
+        : tasksAll.filter(
+            (t) =>
+              (t.assignedToId && t.assignedToId === caller.id) ||
+              (t.createdById && t.createdById === caller.id) ||
+              (t.assignedToEmail && normalizeEmail(t.assignedToEmail) === normalizeEmail(caller.email)) ||
+              serverNamesMatch(t.assignedTo, caller.name) ||
+              serverNamesMatch(t.createdBy, caller.name) ||
+              (t.matterId && visibleMatterIds.has(t.matterId))
+          );
+
+      const clients = (rawClients || []).map((row: any) => ({
+        id: String(row.id),
+        name: row.name || 'Unnamed Client',
+        type: row.type || 'Corporate',
+        industry: row.industry || '',
+        kraPin: row.kra_pin || '',
+        contactPerson: row.contact_person || '',
+        email: row.email || '',
+        phone: row.phone || '',
+        city: row.city || 'Nairobi',
+        activeMattersCount: Number(row.active_matters_count || 0),
+        totalBilledKES: Number(row.total_billed_kes || 0),
+        retainerStatus: row.retainer_status || 'Per-Matter',
+      }));
+
+      const deadlinesAll = (rawDeadlines || []).map((row: any) => ({
+        id: String(row.id),
+        title: row.title || '',
+        category: row.category || 'Hearing',
+        matterId: row.matter_id || '',
+        matterRef: row.matter_ref || '',
+        matterTitle: row.matter_title || '',
+        courtLocation: row.court_location || '',
+        dueDate: row.due_date || '',
+        time: row.time || '09:00 AM',
+        advocateName: row.advocate_name || '',
+        presidingJudge: row.presiding_judge || '',
+        completed: Boolean(row.completed),
+        priority: row.priority || 'High',
+      }));
+
+      const deadlines = canViewAll
+        ? deadlinesAll
+        : deadlinesAll.filter(
+            (d) => serverNamesMatch(d.advocateName, caller.name) || (d.matterId && visibleMatterIds.has(d.matterId))
+          );
+
+      const activities = (rawActivities || [])
+        .map((row: any) => ({
+          id: String(row.id),
+          type: row.type || 'Court Event',
+          title: row.title || '',
+          description: row.description || '',
+          timestamp: row.timestamp || new Date().toISOString(),
+          user: row.user_name || 'Advocate',
+          matterId: row.matter_id || undefined,
+          matterRef: row.matter_ref || undefined,
+        }))
+        .slice(0, 100);
+
+      const notifications = (rawNotifications || [])
+        .map((row: any) => ({
+          id: String(row.id),
+          title: row.title || '',
+          message: row.message || '',
+          timestamp: row.timestamp || new Date().toISOString(),
+          read: Boolean(row.read),
+          type: row.type || 'System',
+          recipientEmail: row.recipient_email || undefined,
+          emailPayload: row.email_payload || undefined,
+        }))
+        .filter(
+          (n) =>
+            canViewAll ||
+            !n.recipientEmail ||
+            normalizeEmail(n.recipientEmail) === normalizeEmail(caller.email)
+        );
+
+      const feeNotes = (rawFeeNotes || []).map((row: any) => ({
+        id: String(row.id),
+        invoiceNumber: row.invoice_number || row.id,
+        clientName: row.client_name || '',
+        clientId: row.client_id || undefined,
+        clientEmail: row.client_email || undefined,
+        clientKraPin: row.client_kra_pin || undefined,
+        clientAddress: row.client_address || undefined,
+        matterId: row.matter_id || undefined,
+        matterRef: row.matter_ref || undefined,
+        matterTitle: row.matter_title || '',
+        dateIssued: row.date_issued || new Date().toISOString().split('T')[0],
+        dueDate: row.due_date || new Date().toISOString().split('T')[0],
+        items: Array.isArray(row.items) ? row.items : [],
+        subtotalKES: Number(row.subtotal_kes || 0),
+        discountKES: Number(row.discount_kes || 0),
+        taxableAmountKES: Number(row.taxable_amount_kes || 0),
+        nonTaxableAmountKES: Number(row.non_taxable_amount_kes || 0),
+        disbursementsKES: Number(row.disbursements_kes || 0),
+        amountKES: Number(row.amount_kes || 0),
+        vatRatePercent: Number(row.vat_rate_percent || 16),
+        vatKES: Number(row.vat_kes || 0),
+        totalKES: Number(row.total_kes || 0),
+        amountPaidKES: Number(row.amount_paid_kes || 0),
+        balanceKES: Number(
+          row.balance_kes !== undefined
+            ? row.balance_kes
+            : Number(row.total_kes || 0) - Number(row.amount_paid_kes || 0)
+        ),
+        status: row.status || 'Unpaid',
+        paymentRef: row.payment_ref || undefined,
+        quoteId: row.quote_id || undefined,
+        quoteNumber: row.quote_number || undefined,
+        notes: row.notes || undefined,
+        customerNotes: row.customer_notes || row.customerNotes || row.notes || undefined,
+        termsAndConditions: row.terms_and_conditions || row.termsAndConditions || undefined,
+        bankDetails: row.bank_details || undefined,
+        paymentsCount: Number(row.payments_count || 0),
+      }));
+
+      const payments = (rawPayments || []).map((row: any) => ({
+        id: String(row.id),
+        receiptNumber: row.receipt_number || row.id,
+        paymentReference: row.payment_reference || '',
+        invoiceId: row.invoice_id || '',
+        invoiceNumber: row.invoice_number || '',
+        clientId: row.client_id || '',
+        clientName: row.client_name || '',
+        matterTitle: row.matter_title || undefined,
+        amountKES: Number(row.amount_kes || 0),
+        paymentMethod: row.payment_method || 'Bank Transfer',
+        paymentDate: row.payment_date || new Date().toISOString().split('T')[0],
+        notes: row.notes || undefined,
+        receivedBy: row.received_by || undefined,
+        createdAt: row.created_at || new Date().toISOString(),
+      }));
+
+      const quotes = (rawQuotes || []).map((row: any) => ({
+        id: String(row.id),
+        quoteNumber: row.quote_number || row.id,
+        title: row.title || 'Quotation',
+        clientId: row.client_id || '',
+        clientName: row.client_name || '',
+        clientEmail: row.client_email || undefined,
+        clientPhone: row.client_phone || undefined,
+        clientAddress: row.client_address || undefined,
+        clientKraPin: row.client_kra_pin || undefined,
+        matterId: row.matter_id || undefined,
+        matterRef: row.matter_ref || undefined,
+        matterTitle: row.matter_title || undefined,
+        quoteDate: row.quote_date || new Date().toISOString().split('T')[0],
+        expiryDate: row.expiry_date || new Date().toISOString().split('T')[0],
+        items: Array.isArray(row.items) ? row.items : [],
+        subtotalKES: Number(row.subtotal_kes || 0),
+        discountPercent: Number(row.discount_percent || 0),
+        discountKES: Number(row.discount_kes || 0),
+        taxableAmountKES: Number(row.taxable_amount_kes || 0),
+        nonTaxableAmountKES: Number(row.non_taxable_amount_kes || 0),
+        vatKES: Number(row.vat_kes || 0),
+        totalKES: Number(row.total_kes || 0),
+        status: row.status || 'Draft',
+        notes: row.notes || undefined,
+        termsAndConditions: row.terms_and_conditions || undefined,
+        convertedInvoiceId: row.converted_invoice_id || undefined,
+        convertedInvoiceNumber: row.converted_invoice_number || undefined,
+        convertedDate: row.converted_date || undefined,
+        createdBy: row.created_by || undefined,
+        createdAt: row.created_at || new Date().toISOString(),
+        updatedAt: row.updated_at || undefined,
+      }));
+
+      return res.json({
+        success: true,
+        matters: rawMatters !== null ? matters : null,
+        clients: rawClients !== null ? clients : null,
+        tasks: rawTasks !== null ? tasks : null,
+        deadlines: rawDeadlines !== null ? deadlines : null,
+        activities: rawActivities !== null ? activities : null,
+        notifications: rawNotifications !== null ? notifications : null,
+        feeNotes: canBilling && rawFeeNotes !== null ? feeNotes : null,
+        payments: canBilling && rawPayments !== null ? payments : null,
+        quotes: canBilling && rawQuotes !== null ? quotes : null,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to load workspace snapshot.' });
+    }
+  });
 }

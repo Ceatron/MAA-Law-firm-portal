@@ -933,7 +933,7 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
   leaveRequests: LeaveRequest[];
   leaveBalances: LeaveBalance[];
 }> {
-  const [
+  let [
     matters,
     tasks,
     clients,
@@ -968,6 +968,32 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
     ChambersCloudService.fetchLeaveRequests(),
     ChambersCloudService.fetchLeaveBalances(),
   ]);
+
+  const needsServerSnapshot =
+    matters == null ||
+    tasks == null ||
+    clients == null ||
+    deadlines == null ||
+    activities == null ||
+    notifications == null ||
+    feeNotes == null ||
+    payments == null ||
+    quotes == null;
+
+  if (needsServerSnapshot) {
+    const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer();
+    if (snapshot) {
+      if (matters == null && snapshot.matters != null) matters = snapshot.matters;
+      if (tasks == null && snapshot.tasks != null) tasks = snapshot.tasks;
+      if (clients == null && snapshot.clients != null) clients = snapshot.clients;
+      if (deadlines == null && snapshot.deadlines != null) deadlines = snapshot.deadlines;
+      if (activities == null && snapshot.activities != null) activities = snapshot.activities;
+      if (notifications == null && snapshot.notifications != null) notifications = snapshot.notifications;
+      if (feeNotes == null && snapshot.feeNotes != null) feeNotes = snapshot.feeNotes;
+      if (payments == null && snapshot.payments != null) payments = snapshot.payments;
+      if (quotes == null && snapshot.quotes != null) quotes = snapshot.quotes;
+    }
+  }
 
   if (matters !== null && matters !== undefined) saveStoredMattersCache(matters);
   if (tasks !== null && tasks !== undefined) saveStoredTasksCache(tasks);
@@ -1015,12 +1041,22 @@ export async function hydrateFromCentralDatabase(user?: Advocate): Promise<void>
   if (!activeUser) return;
 
   try {
-    const [cloudFeeNotes, cloudPayments, cloudMatters, cloudClients] = await Promise.all([
+    let [cloudFeeNotes, cloudPayments, cloudMatters, cloudClients] = await Promise.all([
       ChambersCloudService.fetchFeeNotes().catch(() => null),
       ChambersCloudService.fetchPayments().catch(() => null),
       ChambersCloudService.fetchMatters(activeUser).catch(() => null),
       ChambersCloudService.fetchClients().catch(() => null),
     ]);
+
+    if (cloudFeeNotes == null || cloudPayments == null || cloudMatters == null || cloudClients == null) {
+      const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer().catch(() => null);
+      if (snapshot) {
+        if (cloudFeeNotes == null && snapshot.feeNotes != null) cloudFeeNotes = snapshot.feeNotes;
+        if (cloudPayments == null && snapshot.payments != null) cloudPayments = snapshot.payments;
+        if (cloudMatters == null && snapshot.matters != null) cloudMatters = snapshot.matters;
+        if (cloudClients == null && snapshot.clients != null) cloudClients = snapshot.clients;
+      }
+    }
 
     if (cloudFeeNotes && Array.isArray(cloudFeeNotes)) {
       const validRemoteFeeNotes = cloudFeeNotes.filter((fn: any) => !isDummyFeeNote(fn));

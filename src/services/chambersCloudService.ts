@@ -851,6 +851,46 @@ export class ChambersCloudService {
     }
   }
 
+  static async fetchWorkspaceSnapshotFromServer(): Promise<{
+    matters?: LegalMatter[] | null;
+    clients?: Client[] | null;
+    tasks?: TaskItem[] | null;
+    deadlines?: DeadlineItem[] | null;
+    activities?: ActivityLog[] | null;
+    notifications?: NotificationItem[] | null;
+    feeNotes?: FeeNote[] | null;
+    payments?: PaymentRecord[] | null;
+    quotes?: Quotation[] | null;
+  } | null> {
+    const token = getInMemoryAuthToken();
+    if (!token) return null;
+    try {
+      const res = await fetch('/api/chambers/workspace-snapshot', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.success) {
+        return {
+          matters: data.matters,
+          clients: data.clients,
+          tasks: data.tasks,
+          deadlines: data.deadlines,
+          activities: data.activities,
+          notifications: data.notifications,
+          feeNotes: data.feeNotes,
+          payments: data.payments,
+          quotes: data.quotes,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Subscribe to live database changes across ALL legal practice tables via Supabase Realtime.
    * Updates regional application storage and emits custom events upon mutations.

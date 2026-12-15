@@ -162,6 +162,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
 
     setIsLoading(true);
 
+    const reportAuthFailure = (msg: string, matchedAdv?: Advocate | null) => {
+      recordLoginAttempt({
+        identifier,
+        advocate: matchedAdv ?? findAdvocate(identifier) ?? null,
+        status: 'FAILED',
+        failureReason: msg,
+        loginMethod: 'Password Credentials',
+      });
+      setErrorMessage(msg);
+    };
+
     try {
       // Refresh roster from server if needed so newly created users are recognized across devices
       let currentRoster = loadStaffRoster();
@@ -184,7 +195,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       }
 
       if (matched && (matched.status === 'Suspended' || matched.status === 'Inactive')) {
-        throw new Error(`Your account is currently ${matched.status}. Please contact the Managing Advocate or System Admin.`);
+        reportAuthFailure(
+          `Your account is currently ${matched.status}. Please contact the Managing Advocate or System Admin.`,
+          matched
+        );
+        return;
       }
 
       // Resolve a strictly valid email when possible without fabricating invalid emails with spaces
@@ -194,13 +209,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       } else if (identifier.includes('@')) {
         const cleanedEmail = normalizeEmailValue(identifier).replace(/\s+/g, '');
         if (!isValidEmailFormat(cleanedEmail)) {
-          throw new Error('Please enter a valid work email address (e.g. name@muthoniahagolaw.co.ke).');
+          reportAuthFailure('Please enter a valid work email address (e.g. name@muthoniahagolaw.co.ke).', matched);
+          return;
         }
         targetEmail = cleanedEmail;
       } else {
         const cleanHandle = identifier.toLowerCase();
         if (!/^[a-z0-9._+-]+$/.test(cleanHandle)) {
-          throw new Error(`No staff account found for "${identifier}". Please enter your registered work email address.`);
+          reportAuthFailure(
+            `No staff account found for "${identifier}". Please enter your registered work email address.`,
+            matched
+          );
+          return;
         }
         targetEmail = `${cleanHandle}@muthoniahagolaw.co.ke`;
       }
@@ -230,6 +250,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
             authUserEmail = normalizeEmailValue(loginData.advocate.email || targetEmail);
             authSuccessful = true;
           }
+        } else if (loginRes.status === 403) {
+          const errData = await loginRes.json().catch(() => null);
+          reportAuthFailure(
+            errData?.error || 'Your account is currently disabled. Please contact the Managing Advocate or System Admin.',
+            matched
+          );
+          return;
         }
       } catch {
         // Server endpoint unreachable; continue with Supabase / roster checks
@@ -237,10 +264,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
 
       // 2. Supabase Auth (either as primary verifier or best-effort session sync)
       if (supabase) {
-        const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
-          email: authUserEmail,
-          password: trimmedPassword,
-        });
+        let signInData: any = null;
+        let signInError: any = null;
+        try {
+          const res = await supabase.auth.signInWithPassword({
+            email: authUserEmail,
+            password: trimmedPassword,
+          });
+          signInData = res.data;
+          signInError = res.error;
+        } catch (sbErr: any) {
+          signInError = sbErr;
+        }
 
         if (!signInError && signInData?.user) {
           authSuccessful = true;
@@ -261,16 +296,26 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
             }
             authSuccessful = true;
           } else if (matched) {
-            throw new Error('Incorrect password. Please verify your password or click "Forgot password?".');
+            reportAuthFailure('Incorrect password. Please verify your password or click "Forgot password?".', matched);
+            return;
           } else {
             const rawMsg = (signInError?.message || '').toLowerCase();
             if (rawMsg.includes('invalid login credentials') || rawMsg.includes('user not found')) {
-              throw new Error(`No staff account found for "${identifier}". Please check your work email or contact your administrator.`);
+              reportAuthFailure(
+                `No staff account found for "${identifier}". Please check your work email or contact your administrator.`,
+                matched
+              );
+              return;
             }
             if (rawMsg.includes('invalid') && rawMsg.includes('email')) {
-              throw new Error(`No registered staff account found for "${identifier}". Please enter your full work email address.`);
+              reportAuthFailure(
+                `No registered staff account found for "${identifier}". Please enter your full work email address.`,
+                matched
+              );
+              return;
             }
-            throw new Error(signInError?.message || 'Unable to sign in. Please verify your email and password.');
+            reportAuthFailure(signInError?.message || 'Unable to sign in. Please verify your email and password.', matched);
+            return;
           }
         }
       } else if (!authSuccessful) {
@@ -279,9 +324,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
         if (matched && rosterCheck.valid) {
           authSuccessful = true;
         } else if (matched) {
-          throw new Error('Incorrect password. Please verify your password or click "Forgot password?".');
+          reportAuthFailure('Incorrect password. Please verify your password or click "Forgot password?".', matched);
+          return;
         } else {
-          throw new Error(`No staff account found for "${identifier}". Please check your work email or contact your administrator.`);
+          reportAuthFailure(
+            `No staff account found for "${identifier}". Please check your work email or contact your administrator.`,
+            matched
+          );
+          return;
         }
       }
 
@@ -323,7 +373,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
         }
 
         if (!finalAdvocate) {
-          throw new Error(`Authenticated, but no staff account profile found for "${authUserEmail}". Please contact your administrator.`);
+          reportAuthFailure(
+            `Authenticated, but no staff account profile found for "${authUserEmail}". Please contact your administrator.`,
+            null
+          );
+          return;
         }
 
         // Sync verified profile & password to local roster so offline/subsequent checks stay current
@@ -346,16 +400,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
         onLogin(finalAdvocate);
       }
     } catch (err: any) {
-      console.error('[LandingPage] Login failed:', err);
-      const msg = err.message || 'Invalid email or password. Please verify and try again.';
-      recordLoginAttempt({
-        identifier,
-        advocate: findAdvocate(identifier) || null,
-        status: 'FAILED',
-        failureReason: msg,
-        loginMethod: 'Password Credentials',
-      });
-      setErrorMessage(msg);
+      console.warn('[LandingPage] Sign-in interrupted:', err?.message || err);
+      const msg = err?.message || 'Invalid email or password. Please verify and try again.';
+      reportAuthFailure(msg, findAdvocate(identifier) || null);
     } finally {
       setIsLoading(false);
     }

@@ -102,11 +102,18 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
       const cleanEmail = currentAdvocate.email.trim().toLowerCase();
 
       if (supabase) {
-        // 1. Verify current credentials against Supabase Auth
-        const { data: signInData, error: verifyError } = await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password: currentPassword.trim(),
-        });
+        let signInData: any = null;
+        let verifyError: any = null;
+        try {
+          const res = await supabase.auth.signInWithPassword({
+            email: cleanEmail,
+            password: currentPassword.trim(),
+          });
+          signInData = res.data;
+          verifyError = res.error;
+        } catch (authErr) {
+          verifyError = authErr;
+        }
 
         if (!verifyError && signInData?.user) {
           // Current password verified against Supabase Auth. Update to new password in cloud:
@@ -120,7 +127,8 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         } else {
           // Verify current password against known roster password first
           if (currentPassword.trim() !== actualCurrentPass.trim()) {
-            throw new Error('Current password is incorrect. Please verify and try again.');
+            setErrorMessage('Current password is incorrect. Please verify and try again.');
+            return;
           }
 
           // Best-effort provision in Supabase Auth (never fail on email domain validation)
@@ -135,7 +143,8 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         }
       } else {
         if (currentPassword.trim() !== actualCurrentPass.trim()) {
-          throw new Error('Current password is incorrect. Please verify and try again.');
+          setErrorMessage('Current password is incorrect. Please verify and try again.');
+          return;
         }
       }
 
@@ -188,8 +197,8 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         setSuccessMessage(null);
       }, 1500);
     } catch (err: any) {
-      console.error('[ChangePasswordModal] Password update failed:', err);
-      setErrorMessage(err.message || 'Failed to update password. Please try again.');
+      console.warn('[ChangePasswordModal] Password update notice:', err?.message || err);
+      setErrorMessage(err?.message || 'Failed to update password. Please try again.');
     } finally {
       setIsSaving(false);
     }
