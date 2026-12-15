@@ -409,50 +409,45 @@ export function loadDatabase(): ChambersDatabaseState {
         const cleanedTasks = (rawTasks || []).filter(
           (t: any) =>
             t &&
-            t.id !== 'tsk-1' &&
-            t.id !== 'tsk-4' &&
             !t.title?.includes('Draft Replying Affidavit on Injunction Notice of Motion') &&
             !t.title?.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry')
         );
 
         const rawFeeNotes = Array.isArray(parsed.fee_notes) ? parsed.fee_notes : [];
-        const cleanedFeeNotes = rawFeeNotes.filter(
-          (fn: any) =>
-            fn &&
-            fn.id !== 'fn-1' &&
-            fn.id !== 'fn-2' &&
-            fn.id !== 'fn-3' &&
-            fn.id !== 'inv-1' &&
-            fn.id !== 'inv-2' &&
-            fn.id !== 'inv-3' &&
-            !(
-              ['INV-000001', 'INV-000002', 'INV-000003'].includes(fn.invoiceNumber) &&
-              (fn.clientName?.includes('Stanbic') ||
-                fn.clientName?.includes('Apex') ||
-                fn.clientName?.includes('East Africa') ||
-                fn.subject?.includes('Commercial Recovery') ||
-                fn.subject?.includes('ELC Environmental') ||
-                fn.subject?.includes('Tax Appeals'))
-            )
-        );
+        const cleanedFeeNotes = rawFeeNotes.filter((fn: any) => {
+          if (!fn) return false;
+          if (['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(String(fn.paymentRef || '').toUpperCase())) {
+            return false;
+          }
+          const idMatch = ['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(String(fn.id || '').toLowerCase());
+          const invMatch = ['INV-000001', 'INV-000002', 'INV-000003'].includes(String(fn.invoiceNumber || '').toUpperCase());
+          const seedContentMatch =
+            fn.clientName?.includes('Stanbic') ||
+            fn.clientName?.includes('Apex') ||
+            fn.clientName?.includes('East Africa') ||
+            fn.subject?.includes('Commercial Recovery') ||
+            fn.subject?.includes('ELC Environmental') ||
+            fn.subject?.includes('Tax Appeals');
+          return !((idMatch || invMatch) && seedContentMatch);
+        });
 
         const rawPayments = Array.isArray(parsed.payments) ? parsed.payments : [];
-        const cleanedPayments = rawPayments.filter(
-          (p: any) =>
-            p &&
-            p.id !== 'pay-1' &&
-            p.id !== 'pay-2' &&
-            p.id !== 'pay-3' &&
-            !['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(p.invoiceId) &&
-            !['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(p.paymentReference) &&
-            !['MAA-RCP-2026-001', 'MAA-RCP-2026-002', 'MAA-RCP-2026-003'].includes(p.receiptNumber) &&
-            !(
-              ['INV-000001', 'INV-000002', 'INV-000003'].includes(p.invoiceNumber) &&
-              (p.clientName?.includes('Stanbic') ||
-                p.clientName?.includes('Apex') ||
-                p.clientName?.includes('East Africa'))
-            )
-        );
+        const cleanedPayments = rawPayments.filter((p: any) => {
+          if (!p) return false;
+          if (['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(String(p.paymentReference || '').toUpperCase())) {
+            return false;
+          }
+          const idOrInvMatch =
+            ['pay-1', 'pay-2', 'pay-3'].includes(String(p.id || '').toLowerCase()) ||
+            ['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(String(p.invoiceId || '').toLowerCase()) ||
+            ['MAA-RCP-2026-001', 'MAA-RCP-2026-002', 'MAA-RCP-2026-003'].includes(String(p.receiptNumber || '').toUpperCase()) ||
+            ['INV-000001', 'INV-000002', 'INV-000003'].includes(String(p.invoiceNumber || '').toUpperCase());
+          const seedClientMatch =
+            p.clientName?.includes('Stanbic') ||
+            p.clientName?.includes('Apex') ||
+            p.clientName?.includes('East Africa');
+          return !(idOrInvMatch && seedClientMatch);
+        });
 
         inMemoryDb = {
           ...INITIAL_SEED_DATA,

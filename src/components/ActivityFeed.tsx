@@ -32,14 +32,9 @@ export const ActivityFeed: React.FC<ActivityFeedProps> = ({
   const [isCollapsed, setIsCollapsed] = useState<boolean>(defaultCollapsed);
   const [filter, setFilter] = useState<string>('All');
 
-  // Filter out any mock/test item containing 735 or MAA/CIV/2026/735
+  // Filter out legacy test item MAA/CIV/2026/735
   const sanitizedActivities = activities.filter(
-    (act) =>
-      act &&
-      act.matterRef !== 'MAA/CIV/2026/735' &&
-      !act.matterRef?.includes('735') &&
-      !act.description?.includes('735') &&
-      !act.title?.includes('735')
+    (act) => act && act.matterRef !== 'MAA/CIV/2026/735'
   );
 
   const filteredActivities = sanitizedActivities.filter((act) => {

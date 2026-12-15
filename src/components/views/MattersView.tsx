@@ -44,9 +44,9 @@ export const MattersView: React.FC<MattersViewProps> = ({
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [matterToEdit, setMatterToEdit] = useState<LegalMatter | null>(null);
 
-  // Sanitize matters to exclude 735 test records
+  // Sanitize matters to exclude exact legacy dummy test record
   const sanitizedMatters = matters.filter(
-    (m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !m.referenceNumber?.includes('735')
+    (m) => m && m.id !== 'mat-dummy-735' && m.referenceNumber !== 'MAA/CIV/2026/735'
   );
 
   // Scoped matters based on advocate permissions

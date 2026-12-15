@@ -129,7 +129,7 @@ export const MattersTable: React.FC<MattersTableProps> = ({
     : matters.filter((m) => isMatterVisibleToUser(m, currentAdvocate, tasks));
 
   const validScopedMatters = scopedMatters.filter(
-    (m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !String(m.referenceNumber || '').includes('735')
+    (m) => m && m.id !== 'mat-dummy-735' && m.referenceNumber !== 'MAA/CIV/2026/735'
   );
 
   // Discover any additional real practice areas dynamically from existing data
@@ -164,7 +164,7 @@ export const MattersTable: React.FC<MattersTableProps> = ({
   ].filter(Boolean).length;
 
   const filteredMatters = scopedMatters.filter((m) => {
-    if (m.referenceNumber === 'MAA/CIV/2026/735' || m.referenceNumber?.includes('735')) {
+    if (!m || m.id === 'mat-dummy-735' || m.referenceNumber === 'MAA/CIV/2026/735') {
       return false;
     }
 

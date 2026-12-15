@@ -59,6 +59,7 @@ import {
   deleteStoredQuote,
   isDummyFeeNote,
   isDummyPayment,
+  isDummyMatter,
 } from '../../utils/chambersDataStorage';
 import { toast } from '../../utils/toast';
 import ChambersCloudService from '../../services/chambersCloudService';
@@ -105,23 +106,31 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
     const loadCentralAndCloudData = async () => {
       try {
-        let [cloudNotes, cloudPayments, cloudQuotes] = isSupabaseConfigured()
-          ? await Promise.all([
-              ChambersCloudService.fetchFeeNotes(),
-              ChambersCloudService.fetchPayments(),
-              ChambersCloudService.fetchQuotes(),
-            ])
-          : [null, null, null];
+        const [clientNotes, clientPayments, clientQuotes, snapshot] = await Promise.all([
+          isSupabaseConfigured() ? ChambersCloudService.fetchFeeNotes().catch(() => null) : Promise.resolve(null),
+          isSupabaseConfigured() ? ChambersCloudService.fetchPayments().catch(() => null) : Promise.resolve(null),
+          isSupabaseConfigured() ? ChambersCloudService.fetchQuotes().catch(() => null) : Promise.resolve(null),
+          ChambersCloudService.fetchWorkspaceSnapshotFromServer().catch(() => null),
+        ]);
 
-        const emptyOrNull = (arr: any[] | null | undefined) => !arr || arr.length === 0;
-        if (emptyOrNull(cloudNotes) || emptyOrNull(cloudPayments) || emptyOrNull(cloudQuotes)) {
-          const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer();
-          if (snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured) {
-            if (emptyOrNull(cloudNotes) && snapshot.feeNotes != null) cloudNotes = snapshot.feeNotes;
-            if (emptyOrNull(cloudPayments) && snapshot.payments != null) cloudPayments = snapshot.payments;
-            if (emptyOrNull(cloudQuotes) && snapshot.quotes != null) cloudQuotes = snapshot.quotes;
-          }
-        }
+        const mergeById = <T extends Record<string, any>>(
+          clientList: T[] | null | undefined,
+          serverList: T[] | null | undefined
+        ): T[] | null => {
+          if (serverList == null && clientList == null) return null;
+          if (serverList == null) return clientList || null;
+          if (clientList == null || clientList.length === 0) return serverList;
+          if (serverList.length === 0) return clientList;
+          const map = new Map<string, T>();
+          for (const item of clientList) if (item?.id) map.set(String(item.id), item);
+          for (const item of serverList) if (item?.id) map.set(String(item.id), item);
+          return Array.from(map.values());
+        };
+
+        const validSnapshot = snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured ? snapshot : null;
+        const cloudNotes = validSnapshot ? mergeById(clientNotes, validSnapshot.feeNotes) : clientNotes;
+        const cloudPayments = validSnapshot ? mergeById(clientPayments, validSnapshot.payments) : clientPayments;
+        const cloudQuotes = validSnapshot ? mergeById(clientQuotes, validSnapshot.quotes) : clientQuotes;
 
         if (isCancelled) return;
         if (cloudNotes != null) {
@@ -529,9 +538,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const effectiveCanViewAll = isManagingAdvocate || canUserViewAll(currentAdvocate);
 
   const scopedMatters = effectiveCanViewAll
-    ? (matters || []).filter((m) => m && m.status !== 'Archived' && m.referenceNumber !== 'MAA/CIV/2026/735' && !m.referenceNumber?.includes('735'))
+    ? (matters || []).filter((m) => !isDummyMatter(m) && m.status !== 'Archived')
     : (matters || []).filter(
-        (m) => m && m.status !== 'Archived' && m.referenceNumber !== 'MAA/CIV/2026/735' && !m.referenceNumber?.includes('735') && isMatterVisibleToUser(m, currentAdvocate)
+        (m) => !isDummyMatter(m) && m.status !== 'Archived' && isMatterVisibleToUser(m, currentAdvocate)
       );
 
   // Matters where an agreed/estimated fee was indicated upon matter registration or retainer

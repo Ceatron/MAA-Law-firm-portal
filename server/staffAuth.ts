@@ -439,6 +439,35 @@ function isSameOriginAllowed(req: Request): boolean {
   }
 }
 
+function mapSupabaseStaffRow(staffRow: any, fallback?: Partial<ServerStaffRecord> | null): ServerStaffRecord {
+  const email = normalizeEmail(staffRow?.email || fallback?.email || '');
+  const role = staffRow?.role || fallback?.role || 'Advocate';
+  return {
+    id: String(staffRow?.id || fallback?.id || email),
+    name: staffRow?.name || fallback?.name || email || 'Staff Member',
+    title: staffRow?.title || fallback?.title || role,
+    lskRollNo: staffRow?.lsk_roll_no || fallback?.lskRollNo || '',
+    avatar: staffRow?.avatar || fallback?.avatar || '/avatars/african_lawyer.jpg',
+    email,
+    phone: staffRow?.phone || fallback?.phone || '',
+    practiceArea: staffRow?.practice_area || fallback?.practiceArea || 'Commercial Law',
+    activeCasesCount: Number(staffRow?.active_cases_count ?? fallback?.activeCasesCount ?? 0),
+    billableHoursThisMonth: Number(staffRow?.billable_hours_this_month ?? fallback?.billableHoursThisMonth ?? 0),
+    billingRatePerHour: Number(staffRow?.billing_rate_per_hour ?? fallback?.billingRatePerHour ?? 0),
+    role,
+    status: staffRow?.status || fallback?.status || 'Active',
+    joinedDate: staffRow?.joined_date || fallback?.joinedDate || '2024-01-01',
+    isDeveloper: Boolean(staffRow?.is_developer ?? fallback?.isDeveloper),
+    isSystemAdmin: Boolean(staffRow?.is_system_admin ?? fallback?.isSystemAdmin),
+    permissions:
+      staffRow?.permissions && Object.keys(staffRow.permissions).length > 0
+        ? { ...(fallback?.permissions || {}), ...staffRow.permissions }
+        : fallback?.permissions || {},
+    passwordHash: fallback?.passwordHash || '',
+    activeOtp: fallback?.activeOtp,
+  };
+}
+
 async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecord | null> {
   const authHeader = req.headers.authorization || '';
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -447,6 +476,7 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
   if (!token) return null;
 
   const roster = loadServerStaffStore();
+  const supabase = getServerSupabase();
 
   // 1. Check server-signed HMAC session token
   const verified = verifySessionToken(token);
@@ -455,48 +485,27 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
       roster.find(
         (s) => s.id === verified.sub || normalizeEmail(s.email) === normalizeEmail(verified.email)
       ) || null;
-    if (localMatch) return localMatch;
 
-    const supabaseForSession = getServerSupabase();
-    if (supabaseForSession && verified.email) {
+    if (supabase && verified.email) {
       try {
-        const { data: staffRow } = await supabaseForSession
+        const { data: staffRow } = await supabase
           .from('staff_users')
           .select('*')
           .ilike('email', normalizeEmail(verified.email))
           .maybeSingle();
         if (staffRow) {
-          return {
-            id: String(staffRow.id || verified.sub),
-            name: staffRow.name || verified.email,
-            title: staffRow.title || staffRow.role || verified.role || 'Advocate',
-            lskRollNo: staffRow.lsk_roll_no || '',
-            avatar: staffRow.avatar || '/avatars/african_lawyer.jpg',
-            email: normalizeEmail(staffRow.email || verified.email),
-            phone: staffRow.phone || '',
-            practiceArea: staffRow.practice_area || 'Commercial Law',
-            activeCasesCount: Number(staffRow.active_cases_count || 0),
-            billableHoursThisMonth: Number(staffRow.billable_hours_this_month || 0),
-            billingRatePerHour: Number(staffRow.billing_rate_per_hour || 0),
-            role: staffRow.role || verified.role || 'Advocate',
-            status: staffRow.status || 'Active',
-            joinedDate: staffRow.joined_date || '2024-01-01',
-            isDeveloper: Boolean(staffRow.is_developer),
-            isSystemAdmin: Boolean(staffRow.is_system_admin),
-            permissions: (staffRow.permissions && Object.keys(staffRow.permissions).length > 0)
-              ? staffRow.permissions
-              : {},
-          };
+          return mapSupabaseStaffRow(staffRow, localMatch || { id: verified.sub, email: verified.email, role: verified.role });
         }
       } catch {
-        // ignore lookup failure
+        // Ignore lookup failure and fall back to localMatch
       }
     }
+
+    if (localMatch) return localMatch;
     return null;
   }
 
   // 2. Fallback: verify Supabase JWT if server Supabase client is configured
-  const supabase = getServerSupabase();
   if (supabase) {
     try {
       const { data, error } = await supabase.auth.getUser(token);
@@ -510,32 +519,44 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
             .ilike('email', userEmail)
             .maybeSingle();
           if (staffRow) {
-            return {
-              id: String(staffRow.id || rosterMatch?.id || data.user.id),
-              name: staffRow.name || rosterMatch?.name || userEmail,
-              title: staffRow.title || rosterMatch?.title || staffRow.role || 'Advocate',
-              lskRollNo: staffRow.lsk_roll_no || rosterMatch?.lskRollNo || '',
-              avatar: staffRow.avatar || rosterMatch?.avatar || '/avatars/african_lawyer.jpg',
-              email: userEmail,
-              phone: staffRow.phone || rosterMatch?.phone || '',
-              practiceArea: staffRow.practice_area || rosterMatch?.practiceArea || 'Commercial Law',
-              activeCasesCount: Number(staffRow.active_cases_count || 0),
-              billableHoursThisMonth: Number(staffRow.billable_hours_this_month || 0),
-              billingRatePerHour: Number(staffRow.billing_rate_per_hour || 0),
-              role: staffRow.role || rosterMatch?.role || 'Advocate',
-              status: staffRow.status || rosterMatch?.status || 'Active',
-              joinedDate: staffRow.joined_date || rosterMatch?.joinedDate || '2024-01-01',
-              isDeveloper: Boolean(staffRow.is_developer ?? rosterMatch?.isDeveloper),
-              isSystemAdmin: Boolean(staffRow.is_system_admin ?? rosterMatch?.isSystemAdmin),
-              permissions: (staffRow.permissions && Object.keys(staffRow.permissions).length > 0)
-                ? staffRow.permissions
-                : rosterMatch?.permissions || {},
-            };
+            return mapSupabaseStaffRow(staffRow, rosterMatch || { id: data.user.id, email: userEmail });
           }
         } catch {
-          // Fall back to roster match below
+          // Fall back to roster match or authenticated Supabase user metadata below
         }
-        return rosterMatch;
+
+        if (rosterMatch) return rosterMatch;
+
+        // Authenticated Supabase Auth user with no local/staff_users row yet: preserve valid authenticated identity
+        const metaRole =
+          (data.user.app_metadata as any)?.role ||
+          (data.user.user_metadata as any)?.role ||
+          'Advocate';
+        const metaName =
+          (data.user.user_metadata as any)?.full_name ||
+          (data.user.user_metadata as any)?.name ||
+          userEmail.split('@')[0];
+
+        return {
+          id: String(data.user.id),
+          name: String(metaName),
+          title: String(metaRole),
+          lskRollNo: '',
+          avatar: '/avatars/african_lawyer.jpg',
+          email: userEmail,
+          phone: '',
+          practiceArea: 'Commercial Law',
+          activeCasesCount: 0,
+          billableHoursThisMonth: 0,
+          billingRatePerHour: 0,
+          role: String(metaRole),
+          status: 'Active',
+          joinedDate: (data.user.created_at || new Date().toISOString()).split('T')[0],
+          isDeveloper: false,
+          isSystemAdmin: String(metaRole) === 'System Admin',
+          permissions: {},
+          passwordHash: '',
+        };
       }
     } catch {
       return null;
@@ -669,32 +690,41 @@ export function registerStaffAuthRoutes(app: Express): void {
           const { data } = await supabase.from('staff_users').select('*');
           if (Array.isArray(data) && data.length > 0) {
             const byId = new Map(roster.map((r) => [r.id, r]));
+            const byEmail = new Map(roster.map((r) => [normalizeEmail(r.email), r]));
             let changed = false;
             for (const row of data) {
               const email = normalizeEmail(row.email);
               if (!row.id || !email) continue;
-              if (!byId.has(row.id)) {
-                roster.push({
-                  id: String(row.id),
-                  name: row.name || '',
-                  title: row.title || row.role || 'Advocate',
-                  lskRollNo: row.lsk_roll_no || '',
-                  avatar: row.avatar || '/avatars/african_lawyer.jpg',
-                  email,
-                  phone: row.phone || '+254 700 000 000',
-                  practiceArea: row.practice_area || 'Commercial Law',
-                  activeCasesCount: Number(row.active_cases_count || 0),
-                  billableHoursThisMonth: Number(row.billable_hours_this_month || 0),
-                  billingRatePerHour: Number(row.billing_rate_per_hour || 0),
-                  role: row.role || 'Advocate',
-                  status: row.status || 'Active',
-                  joinedDate: row.joined_date || '2024-01-01',
-                  isDeveloper: Boolean(row.is_developer),
-                  isSystemAdmin: Boolean(row.is_system_admin),
-                  permissions: row.permissions || {},
+              const existing = byId.get(row.id) || byEmail.get(email);
+              if (!existing) {
+                const created = mapSupabaseStaffRow(row, {
                   passwordHash: hashSecret('TemporaryPass2026!'),
                 });
+                roster.push(created);
+                byId.set(created.id, created);
+                byEmail.set(email, created);
                 changed = true;
+              } else {
+                const updatedRole = row.role || existing.role;
+                const updatedPerms =
+                  row.permissions && Object.keys(row.permissions).length > 0
+                    ? { ...(existing.permissions || {}), ...row.permissions }
+                    : existing.permissions || {};
+                if (
+                  updatedRole !== existing.role ||
+                  Boolean(row.is_system_admin) !== Boolean(existing.isSystemAdmin) ||
+                  JSON.stringify(updatedPerms) !== JSON.stringify(existing.permissions || {}) ||
+                  (row.name && row.name !== existing.name)
+                ) {
+                  existing.name = row.name || existing.name;
+                  existing.title = row.title || existing.title;
+                  existing.role = updatedRole;
+                  existing.status = row.status || existing.status;
+                  existing.isDeveloper = Boolean(row.is_developer ?? existing.isDeveloper);
+                  existing.isSystemAdmin = Boolean(row.is_system_admin ?? existing.isSystemAdmin);
+                  existing.permissions = updatedPerms;
+                  changed = true;
+                }
               }
             }
             if (changed) saveServerStaffStore(roster);
@@ -1083,21 +1113,43 @@ export function registerStaffAuthRoutes(app: Express): void {
         });
       }
 
-      let rows: any[] | null = null;
-      const ordered = await supabase.from('matters').select('*').order('created_date', { ascending: false });
-      if (!ordered.error) {
-        rows = ordered.data || [];
-      } else {
-        const plain = await supabase.from('matters').select('*');
-        if (plain.error) {
-          return res.status(500).json({ success: false, error: plain.error.message });
+      const fetchPaginatedRows = async (table: string, orderCol?: string): Promise<any[] | null> => {
+        const pageSize = 1000;
+        const all: any[] = [];
+        let useOrder = Boolean(orderCol);
+        for (let page = 0; page < 50; page++) {
+          const from = page * pageSize;
+          const to = from + pageSize - 1;
+          let query = supabase.from(table).select('*').range(from, to);
+          if (useOrder && orderCol) {
+            query = query.order(orderCol, { ascending: false });
+          }
+          let { data, error } = await query;
+          if (error && useOrder) {
+            useOrder = false;
+            const retry = await supabase.from(table).select('*').range(from, to);
+            data = retry.data;
+            error = retry.error;
+          }
+          if (error) {
+            if (page === 0) return null;
+            break;
+          }
+          const rows = data || [];
+          all.push(...rows);
+          if (rows.length < pageSize) break;
         }
-        rows = plain.data || [];
+        return all;
+      };
+
+      const rows = await fetchPaginatedRows('matters', 'created_date');
+      if (rows === null) {
+        return res.status(500).json({ success: false, error: 'Failed to load matters from database.' });
       }
 
       const mapped = rows
         .map(mapServerMatterRow)
-        .filter((m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !String(m.referenceNumber || '').includes('735'));
+        .filter((m) => m && m.id !== 'mat-dummy-735' && m.referenceNumber !== 'MAA/CIV/2026/735');
 
       if (canServerViewAllMatters(caller)) {
         return res.json({ success: true, matters: mapped });
@@ -1302,16 +1354,25 @@ export function registerStaffAuthRoutes(app: Express): void {
       );
 
       const safeSelect = async (table: string) => {
+        const pageSize = 1000;
+        const collected: any[] = [];
         try {
-          const { data, error } = await supabase.from(table).select('*');
-          if (error) {
-            console.warn(`[Workspace Snapshot] Select failed on ${table}:`, error.message);
-            return null;
+          for (let page = 0; page < 50; page++) {
+            const from = page * pageSize;
+            const to = from + pageSize - 1;
+            const { data, error } = await supabase.from(table).select('*').range(from, to);
+            if (error) {
+              console.warn(`[Workspace Snapshot] Select failed on ${table}:`, error.message);
+              return page === 0 ? null : collected;
+            }
+            const chunk = data || [];
+            collected.push(...chunk);
+            if (chunk.length < pageSize) break;
           }
-          return data || [];
+          return collected;
         } catch (err: any) {
           console.warn(`[Workspace Snapshot] Select exception on ${table}:`, err?.message || err);
-          return null;
+          return collected.length > 0 ? collected : null;
         }
       };
 
@@ -1355,7 +1416,7 @@ export function registerStaffAuthRoutes(app: Express): void {
 
       const mattersAll = (rawMatters || [])
         .map(mapServerMatterRow)
-        .filter((m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !String(m.referenceNumber || '').includes('735'));
+        .filter((m) => m && m.id !== 'mat-dummy-735' && m.referenceNumber !== 'MAA/CIV/2026/735');
 
       const tasksAll = (rawTasks || []).map((row: any) => ({
         id: String(row.id),

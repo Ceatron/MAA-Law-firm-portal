@@ -82,15 +82,29 @@ function safeSet<T>(key: string, data: T): void {
 // ============================================================================
 // 1. MATTERS
 // ============================================================================
+export const isDummyMatter = (m: any): boolean =>
+  !m ||
+  typeof m !== 'object' ||
+  m.id === 'mat-dummy-735' ||
+  m.referenceNumber === 'MAA/CIV/2026/735';
+
+export const isDummyTask = (t: any): boolean => {
+  if (!t || typeof t !== 'object') return true;
+  if (t.matterRef === 'MAA/CIV/2026/735') return true;
+  const title = String(t.title || '');
+  return (
+    title.includes('Draft Replying Affidavit on Injunction Notice of Motion') ||
+    title.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry')
+  );
+};
+
+export const isDummyActivity = (a: any): boolean =>
+  !a ||
+  typeof a !== 'object' ||
+  a.matterRef === 'MAA/CIV/2026/735';
+
 export const loadSavedMatters = (): LegalMatter[] => {
-  const isValidMatter = (m: any): boolean =>
-    Boolean(
-      m &&
-      typeof m === 'object' &&
-      m.referenceNumber !== 'MAA/CIV/2026/735' &&
-      !String(m.referenceNumber || '').includes('735') &&
-      m.id !== 'mat-dummy-735'
-    );
+  const isValidMatter = (m: any): boolean => !isDummyMatter(m);
 
   const loaded = safeGet<LegalMatter[]>(STORAGE_KEYS.MATTERS, []);
   const filtered = (Array.isArray(loaded) ? loaded : []).filter(isValidMatter);
@@ -218,18 +232,7 @@ export const deleteStoredClient = async (clientId: string): Promise<void> => {
 // ============================================================================
 export const loadSavedTasks = (): TaskItem[] => {
   const loaded = safeGet<TaskItem[]>(STORAGE_KEYS.TASKS, []);
-  const filtered = (loaded || []).filter(
-    (t) =>
-      t &&
-      t.id !== 'tsk-1' &&
-      t.id !== 'tsk-4' &&
-      !t.title?.includes('Draft Replying Affidavit on Injunction Notice of Motion') &&
-      !t.title?.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry') &&
-      t.matterRef !== 'MAA/CIV/2026/735' &&
-      !t.matterRef?.includes('735') &&
-      !t.title?.includes('735') &&
-      !t.description?.includes('735')
-  );
+  const filtered = (loaded || []).filter((t) => !isDummyTask(t));
   if (filtered.length !== loaded.length) {
     safeSet(STORAGE_KEYS.TASKS, filtered);
   }
@@ -332,14 +335,7 @@ export const deleteStoredDeadline = async (deadlineId: string): Promise<void> =>
 // ============================================================================
 export const loadSavedActivities = (): ActivityLog[] => {
   const loaded = safeGet<ActivityLog[]>(STORAGE_KEYS.ACTIVITIES, []);
-  const filtered = (loaded || []).filter(
-    (a) =>
-      a &&
-      a.matterRef !== 'MAA/CIV/2026/735' &&
-      !a.matterRef?.includes('735') &&
-      !a.title?.includes('735') &&
-      !a.description?.includes('735')
-  );
+  const filtered = (loaded || []).filter((a) => !isDummyActivity(a));
   if (filtered.length !== loaded.length) {
     safeSet(STORAGE_KEYS.ACTIVITIES, filtered);
   }
@@ -407,37 +403,35 @@ export const deleteStoredNotification = async (notificationId: string): Promise<
 // ============================================================================
 
 export const isDummyFeeNote = (fn: any): boolean => {
-  if (!fn) return true;
+  if (!fn || typeof fn !== 'object') return true;
   const id = String(fn.id || '').toLowerCase();
   const invNum = String(fn.invoiceNumber || '').trim().toUpperCase();
   const clientName = String(fn.clientName || fn.clientParticulars || '').toLowerCase();
   const subject = String(fn.subject || fn.matterTitle || fn.matterReference || '').toLowerCase();
   const payRef = String(fn.paymentRef || '').toUpperCase();
 
-  if (['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(id)) {
-    return true;
-  }
   if (['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(payRef)) {
     return true;
   }
-  // Scope dummy client/subject matching strictly to the 3 dummy seed invoice numbers
-  if (
-    ['INV-000001', 'INV-000002', 'INV-000003'].includes(invNum) &&
-    (clientName.includes('stanbic') ||
-      clientName.includes('apex properties') ||
-      clientName.includes('east africa grain') ||
-      clientName.includes('grain mills') ||
-      subject.includes('commercial recovery') ||
-      subject.includes('elc environmental') ||
-      subject.includes('tax appeals'))
-  ) {
-    return true;
-  }
-  return false;
+
+  const matchesSeedInvoiceIdentity =
+    ['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(id) ||
+    ['INV-000001', 'INV-000002', 'INV-000003'].includes(invNum);
+
+  const matchesSeedContent =
+    clientName.includes('stanbic') ||
+    clientName.includes('apex properties') ||
+    clientName.includes('east africa grain') ||
+    clientName.includes('grain mills') ||
+    subject.includes('commercial recovery') ||
+    subject.includes('elc environmental') ||
+    subject.includes('tax appeals');
+
+  return matchesSeedInvoiceIdentity && matchesSeedContent;
 };
 
 export const isDummyPayment = (p: any): boolean => {
-  if (!p) return true;
+  if (!p || typeof p !== 'object') return true;
   const id = String(p.id || '').toLowerCase();
   const payRef = String(p.paymentReference || '').trim().toUpperCase();
   const rcpNum = String(p.receiptNumber || '').trim().toUpperCase();
@@ -445,19 +439,23 @@ export const isDummyPayment = (p: any): boolean => {
   const invId = String(p.invoiceId || '').toLowerCase();
   const client = String(p.clientName || '').toLowerCase();
 
-  if (['pay-1', 'pay-2', 'pay-3', 'fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(id) || ['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(invId)) return true;
-  if (['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(payRef)) return true;
-  if (
-    (['MAA-RCP-2026-001', 'MAA-RCP-2026-002', 'MAA-RCP-2026-003'].includes(rcpNum) ||
-      ['INV-000001', 'INV-000002', 'INV-000003'].includes(invNum)) &&
-    (client.includes('stanbic') ||
-      client.includes('apex properties') ||
-      client.includes('east africa grain') ||
-      client.includes('grain mills'))
-  ) {
+  if (['MPESA-SBK78231', 'TXN-APX99214', 'CHQ-EAG00192'].includes(payRef)) {
     return true;
   }
-  return false;
+
+  const matchesSeedPaymentIdentity =
+    ['pay-1', 'pay-2', 'pay-3'].includes(id) ||
+    ['fn-1', 'fn-2', 'fn-3', 'inv-1', 'inv-2', 'inv-3'].includes(invId) ||
+    ['MAA-RCP-2026-001', 'MAA-RCP-2026-002', 'MAA-RCP-2026-003'].includes(rcpNum) ||
+    ['INV-000001', 'INV-000002', 'INV-000003'].includes(invNum);
+
+  const matchesSeedClient =
+    client.includes('stanbic') ||
+    client.includes('apex properties') ||
+    client.includes('east africa grain') ||
+    client.includes('grain mills');
+
+  return matchesSeedPaymentIdentity && matchesSeedClient;
 };
 
 export const loadSavedFeeNotes = (): FeeNote[] => {
@@ -951,6 +949,7 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
     timeEntries,
     leaveRequests,
     leaveBalances,
+    snapshot,
   ] = await Promise.all([
     ChambersCloudService.fetchMatters(user),
     ChambersCloudService.fetchTasks(user),
@@ -968,58 +967,60 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
     ChambersCloudService.fetchTimeEntries(),
     ChambersCloudService.fetchLeaveRequests(),
     ChambersCloudService.fetchLeaveBalances(),
+    ChambersCloudService.fetchWorkspaceSnapshotFromServer(),
   ]);
 
-  const isNullOrEmpty = <T>(val: T[] | null | undefined): boolean => !val || val.length === 0;
+  // Union helper so partial client-side RLS subsets never hide records returned by the authenticated server snapshot
+  const mergeById = <T extends Record<string, any>>(
+    clientList: T[] | null | undefined,
+    serverList: T[] | null | undefined,
+    keyField: string = 'id'
+  ): T[] | null => {
+    if (serverList == null && clientList == null) return null;
+    if (serverList == null) return clientList || null;
+    if (clientList == null || clientList.length === 0) return serverList;
+    if (serverList.length === 0) return clientList;
 
-  // Trigger server workspace snapshot if ANY collection is null OR empty (since Supabase RLS returns [] when JWT role/email mismatches)
-  const needsServerSnapshot =
-    isNullOrEmpty(matters) ||
-    isNullOrEmpty(tasks) ||
-    isNullOrEmpty(clients) ||
-    isNullOrEmpty(deadlines) ||
-    isNullOrEmpty(activities) ||
-    isNullOrEmpty(notifications) ||
-    isNullOrEmpty(feeNotes) ||
-    isNullOrEmpty(payments) ||
-    isNullOrEmpty(quotes) ||
-    isNullOrEmpty(documents) ||
-    isNullOrEmpty(folders) ||
-    isNullOrEmpty(drafts) ||
-    isNullOrEmpty(onboardings) ||
-    isNullOrEmpty(timeEntries) ||
-    isNullOrEmpty(leaveRequests) ||
-    isNullOrEmpty(leaveBalances);
+    const map = new Map<string, T>();
+    for (const item of clientList) {
+      if (!item) continue;
+      const key = String(item[keyField] ?? '');
+      if (key) map.set(key, item);
+    }
+    for (const item of serverList) {
+      if (!item) continue;
+      const key = String(item[keyField] ?? '');
+      if (key) map.set(key, item);
+    }
+    return Array.from(map.values());
+  };
 
   let authRequired = false;
   let serverUnconfigured = false;
 
-  if (needsServerSnapshot) {
-    const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer();
-    if (snapshot?.authRequired) {
-      authRequired = true;
-    } else if (snapshot?.serverUnconfigured) {
-      serverUnconfigured = true;
-    } else if (snapshot) {
-      if (isNullOrEmpty(matters) && snapshot.matters != null) matters = snapshot.matters;
-      if (isNullOrEmpty(tasks) && snapshot.tasks != null) tasks = snapshot.tasks;
-      if (isNullOrEmpty(clients) && snapshot.clients != null) clients = snapshot.clients;
-      if (isNullOrEmpty(deadlines) && snapshot.deadlines != null) deadlines = snapshot.deadlines;
-      if (isNullOrEmpty(activities) && snapshot.activities != null) activities = snapshot.activities;
-      if (isNullOrEmpty(notifications) && snapshot.notifications != null) notifications = snapshot.notifications;
-      if (isNullOrEmpty(feeNotes) && snapshot.feeNotes != null) feeNotes = snapshot.feeNotes;
-      if (isNullOrEmpty(payments) && snapshot.payments != null) payments = snapshot.payments;
-      if (isNullOrEmpty(quotes) && snapshot.quotes != null) quotes = snapshot.quotes;
-      if (isNullOrEmpty(documents) && snapshot.documents != null) documents = snapshot.documents;
-      if (isNullOrEmpty(folders) && snapshot.folders != null) folders = snapshot.folders;
-      if (isNullOrEmpty(drafts) && snapshot.drafts != null) drafts = snapshot.drafts;
-      if (isNullOrEmpty(onboardings) && snapshot.onboardings != null) onboardings = snapshot.onboardings;
-      if (isNullOrEmpty(timeEntries) && snapshot.timeEntries != null) timeEntries = snapshot.timeEntries;
-      if (isNullOrEmpty(leaveRequests) && snapshot.leaveRequests != null) leaveRequests = snapshot.leaveRequests;
-      if (isNullOrEmpty(leaveBalances) && snapshot.leaveBalances != null) leaveBalances = snapshot.leaveBalances;
-      if (snapshot.chambersSettings) {
-        saveChambersSettingsCache(snapshot.chambersSettings);
-      }
+  if (snapshot?.authRequired) {
+    authRequired = true;
+  } else if (snapshot?.serverUnconfigured) {
+    serverUnconfigured = true;
+  } else if (snapshot) {
+    matters = mergeById(matters, snapshot.matters);
+    tasks = mergeById(tasks, snapshot.tasks);
+    clients = mergeById(clients, snapshot.clients);
+    deadlines = mergeById(deadlines, snapshot.deadlines);
+    activities = mergeById(activities, snapshot.activities);
+    notifications = mergeById(notifications, snapshot.notifications);
+    feeNotes = mergeById(feeNotes, snapshot.feeNotes);
+    payments = mergeById(payments, snapshot.payments);
+    quotes = mergeById(quotes, snapshot.quotes);
+    documents = mergeById(documents, snapshot.documents);
+    folders = mergeById(folders, snapshot.folders);
+    drafts = mergeById(drafts, snapshot.drafts);
+    onboardings = mergeById(onboardings, snapshot.onboardings);
+    timeEntries = mergeById(timeEntries, snapshot.timeEntries);
+    leaveRequests = mergeById(leaveRequests, snapshot.leaveRequests);
+    leaveBalances = mergeById(leaveBalances, snapshot.leaveBalances, 'staffName');
+    if (snapshot.chambersSettings) {
+      saveChambersSettingsCache(snapshot.chambersSettings);
     }
   }
 
@@ -1081,27 +1082,33 @@ export async function hydrateFromCentralDatabase(user?: Advocate): Promise<void>
   if (!activeUser) return;
 
   try {
-    let [cloudFeeNotes, cloudPayments, cloudMatters, cloudClients] = await Promise.all([
+    let [cloudFeeNotes, cloudPayments, cloudMatters, cloudClients, snapshot] = await Promise.all([
       ChambersCloudService.fetchFeeNotes().catch(() => null),
       ChambersCloudService.fetchPayments().catch(() => null),
       ChambersCloudService.fetchMatters(activeUser).catch(() => null),
       ChambersCloudService.fetchClients().catch(() => null),
+      ChambersCloudService.fetchWorkspaceSnapshotFromServer().catch(() => null),
     ]);
 
-    const emptyOrNull = (arr: any[] | null | undefined) => !arr || arr.length === 0;
-    if (
-      emptyOrNull(cloudFeeNotes) ||
-      emptyOrNull(cloudPayments) ||
-      emptyOrNull(cloudMatters) ||
-      emptyOrNull(cloudClients)
-    ) {
-      const snapshot = await ChambersCloudService.fetchWorkspaceSnapshotFromServer().catch(() => null);
-      if (snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured) {
-        if (emptyOrNull(cloudFeeNotes) && snapshot.feeNotes != null) cloudFeeNotes = snapshot.feeNotes;
-        if (emptyOrNull(cloudPayments) && snapshot.payments != null) cloudPayments = snapshot.payments;
-        if (emptyOrNull(cloudMatters) && snapshot.matters != null) cloudMatters = snapshot.matters;
-        if (emptyOrNull(cloudClients) && snapshot.clients != null) cloudClients = snapshot.clients;
-      }
+    const mergeById = <T extends Record<string, any>>(
+      clientList: T[] | null | undefined,
+      serverList: T[] | null | undefined
+    ): T[] | null => {
+      if (serverList == null && clientList == null) return null;
+      if (serverList == null) return clientList || null;
+      if (clientList == null || clientList.length === 0) return serverList;
+      if (serverList.length === 0) return clientList;
+      const map = new Map<string, T>();
+      for (const item of clientList) if (item?.id) map.set(String(item.id), item);
+      for (const item of serverList) if (item?.id) map.set(String(item.id), item);
+      return Array.from(map.values());
+    };
+
+    if (snapshot && !snapshot.authRequired && !snapshot.serverUnconfigured) {
+      cloudFeeNotes = mergeById(cloudFeeNotes, snapshot.feeNotes);
+      cloudPayments = mergeById(cloudPayments, snapshot.payments);
+      cloudMatters = mergeById(cloudMatters, snapshot.matters);
+      cloudClients = mergeById(cloudClients, snapshot.clients);
     }
 
     if (cloudFeeNotes && Array.isArray(cloudFeeNotes)) {
@@ -1129,9 +1136,7 @@ export async function hydrateFromCentralDatabase(user?: Advocate): Promise<void>
     }
 
     if (cloudMatters && Array.isArray(cloudMatters)) {
-      const validRemoteMatters = cloudMatters.filter(
-        (m: any) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !m.referenceNumber?.includes('735')
-      );
+      const validRemoteMatters = cloudMatters.filter((m: any) => !isDummyMatter(m));
       saveStoredMattersCache(validRemoteMatters);
     }
 

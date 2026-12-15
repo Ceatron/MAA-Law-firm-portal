@@ -51,8 +51,6 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
   ).filter(
     (t) =>
       t &&
-      t.id !== 'tsk-1' &&
-      t.id !== 'tsk-4' &&
       !t.title?.includes('Draft Replying Affidavit on Injunction Notice of Motion') &&
       !t.title?.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry')
   );

@@ -72,6 +72,9 @@ import {
   loadSavedFeeNotes,
   isDummyFeeNote,
   isDummyPayment,
+  isDummyMatter,
+  isDummyTask,
+  isDummyActivity,
   initChambersDatabaseSync,
   syncAllChambersDataFromCloud,
 } from './utils/chambersDataStorage';
@@ -227,16 +230,60 @@ export default function App() {
     };
   }, []);
 
-  // Sync remote staff roster on mount so staff emails stay updated across sessions
+  // Sync remote staff roster & live server session on mount so roles/emails/permissions stay current
   useEffect(() => {
     let active = true;
+    const refreshCurrentAdvocateFromRoster = (roster: Advocate[], serverAdvocate?: Advocate | null) => {
+      if (!active) return;
+      setCurrentAdvocate((prev) => {
+        const targetEmail = (serverAdvocate?.email || prev?.email || '').trim().toLowerCase();
+        const found =
+          (targetEmail && roster.find((a) => a.email.toLowerCase() === targetEmail)) ||
+          (prev?.id && roster.find((a) => a.id === prev.id)) ||
+          serverAdvocate ||
+          null;
+        if (!found) return prev;
+        const next = serverAdvocate
+          ? {
+              ...found,
+              ...serverAdvocate,
+              permissions: {
+                ...(found.permissions || {}),
+                ...(serverAdvocate.permissions || {}),
+              },
+            }
+          : found;
+        const sameRole = next.role === prev.role && next.isSystemAdmin === prev.isSystemAdmin;
+        const samePerms = JSON.stringify(next.permissions || {}) === JSON.stringify(prev.permissions || {});
+        if (sameRole && samePerms && next.id === prev.id && next.email === prev.email) {
+          return prev;
+        }
+        saveAuthSession(next, true);
+        return next;
+      });
+    };
+
     const syncStaff = async () => {
+      let serverAdvocate: Advocate | null = null;
+      try {
+        const sessionRes = await fetch('/api/auth/session', { credentials: 'same-origin' });
+        if (sessionRes.ok) {
+          const sessionData = await sessionRes.json().catch(() => null);
+          if (active && sessionData?.authenticated && sessionData?.advocate) {
+            serverAdvocate = sessionData.advocate as Advocate;
+          }
+        }
+      } catch {
+        // Ignore network errors
+      }
+
       try {
         const res = await fetch('/api/staff/roster');
         if (res.ok) {
           const data = await res.json();
           if (active && Array.isArray(data?.staff) && data.staff.length > 0) {
-            mergeRemoteStaffRoster(data.staff);
+            const merged = mergeRemoteStaffRoster(data.staff);
+            refreshCurrentAdvocateFromRoster(merged, serverAdvocate);
           }
         }
       } catch {
@@ -245,10 +292,15 @@ export default function App() {
       try {
         const cloudStaff = await ChambersCloudService.fetchStaffUsers();
         if (active && Array.isArray(cloudStaff) && cloudStaff.length > 0) {
-          mergeRemoteStaffRoster(cloudStaff);
+          const merged = mergeRemoteStaffRoster(cloudStaff);
+          refreshCurrentAdvocateFromRoster(merged, serverAdvocate);
+        } else if (serverAdvocate) {
+          refreshCurrentAdvocateFromRoster(loadStaffRoster(), serverAdvocate);
         }
       } catch {
-        // Ignore cloud fetch errors
+        if (serverAdvocate) {
+          refreshCurrentAdvocateFromRoster(loadStaffRoster(), serverAdvocate);
+        }
       }
     };
     syncStaff();
@@ -284,42 +336,22 @@ export default function App() {
     saveAuthSession(advocate, true);
   };
 
-  // Core Datasets State loaded from persistent storage (excluding test 735 records)
+  // Core Datasets State loaded from persistent storage (excluding exact legacy dummy test records)
   const [matters, setMatters] = useState<LegalMatter[]>(() =>
-    loadSavedMatters().filter(
-      (m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !m.referenceNumber?.includes('735')
-    )
+    loadSavedMatters().filter((m) => !isDummyMatter(m))
   );
   const [clients, setClients] = useState<Client[]>(() => loadSavedClients());
   const [tasks, setTasks] = useState<TaskItem[]>(() =>
-    loadSavedTasks().filter(
-      (t) =>
-        t &&
-        t.id !== 'tsk-1' &&
-        t.id !== 'tsk-4' &&
-        !t.title?.includes('Draft Replying Affidavit on Injunction Notice of Motion') &&
-        !t.title?.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry') &&
-        t.matterRef !== 'MAA/CIV/2026/735' &&
-        !t.matterRef?.includes('735') &&
-        !t.description?.includes('735') &&
-        !t.title?.includes('735')
-    )
+    loadSavedTasks().filter((t) => !isDummyTask(t))
   );
   const [deadlines, setDeadlines] = useState<DeadlineItem[]>(() => loadSavedDeadlines());
   const [activities, setActivities] = useState(() =>
-    loadSavedActivities().filter(
-      (a) =>
-        a &&
-        a.matterRef !== 'MAA/CIV/2026/735' &&
-        !a.matterRef?.includes('735') &&
-        !a.description?.includes('735') &&
-        !a.title?.includes('735')
-    )
+    loadSavedActivities().filter((a) => !isDummyActivity(a))
   );
   const [notifications, setNotifications] = useState(() => loadSavedNotifications());
   const [feeNotes, setFeeNotes] = useState<FeeNote[]>(() => loadSavedFeeNotes());
 
-  // Proactively purge removed tasks and test data from browser storage
+  // Proactively purge exact legacy dummy records from browser storage without touching real records
   useEffect(() => {
     try {
       ['muthoni_ahago_tasks_v1', 'muthoni_ahago_tasks_v2'].forEach((key) => {
@@ -328,15 +360,7 @@ export default function App() {
           try {
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed)) {
-              const cleaned = parsed.filter(
-                (t: any) =>
-                  t.id !== 'tsk-1' &&
-                  t.id !== 'tsk-4' &&
-                  !t.title?.includes('Draft Replying Affidavit on Injunction Notice of Motion') &&
-                  !t.title?.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry') &&
-                  t.matterRef !== 'MAA/CIV/2026/735' &&
-                  !t.matterRef?.includes('735')
-              );
+              const cleaned = parsed.filter((t: any) => !isDummyTask(t));
               if (cleaned.length !== parsed.length) {
                 localStorage.setItem(key, JSON.stringify(cleaned));
               }
@@ -345,21 +369,31 @@ export default function App() {
         }
       });
 
-      ['muthoni_ahago_matters_v3', 'muthoni_ahago_activities_v1'].forEach((key) => {
-        const raw = localStorage.getItem(key);
-        if (raw && (raw.includes('735') || raw.includes('MAA/CIV/2026/735'))) {
-          try {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) {
-              const cleaned = parsed.filter((item: any) => {
-                const str = JSON.stringify(item);
-                return !str.includes('735') && !str.includes('MAA/CIV/2026/735');
-              });
-              localStorage.setItem(key, JSON.stringify(cleaned));
+      const rawMatters = localStorage.getItem('muthoni_ahago_matters_v3');
+      if (rawMatters) {
+        try {
+          const parsed = JSON.parse(rawMatters);
+          if (Array.isArray(parsed)) {
+            const cleaned = parsed.filter((m: any) => !isDummyMatter(m));
+            if (cleaned.length !== parsed.length) {
+              localStorage.setItem('muthoni_ahago_matters_v3', JSON.stringify(cleaned));
             }
-          } catch {}
-        }
-      });
+          }
+        } catch {}
+      }
+
+      const rawActivities = localStorage.getItem('muthoni_ahago_activities_v1');
+      if (rawActivities) {
+        try {
+          const parsed = JSON.parse(rawActivities);
+          if (Array.isArray(parsed)) {
+            const cleaned = parsed.filter((a: any) => !isDummyActivity(a));
+            if (cleaned.length !== parsed.length) {
+              localStorage.setItem('muthoni_ahago_activities_v1', JSON.stringify(cleaned));
+            }
+          }
+        } catch {}
+      }
 
       // Purge dummy fee notes & dummy payments
       const rawFeeNotes = localStorage.getItem('muthoni_ahago_fee_notes_v1');
@@ -467,13 +501,27 @@ export default function App() {
           );
         }
 
-        setMatters(snapshot.matters || []);
-        setClients(snapshot.clients || []);
-        setTasks(snapshot.tasks || []);
-        setDeadlines(snapshot.deadlines || []);
-        setActivities(snapshot.activities || []);
-        setNotifications(snapshot.notifications || []);
-        setFeeNotes(snapshot.feeNotes || []);
+        if (Array.isArray(snapshot.matters) && (snapshot.matters.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+          setMatters(snapshot.matters);
+        }
+        if (Array.isArray(snapshot.clients) && (snapshot.clients.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+          setClients(snapshot.clients);
+        }
+        if (Array.isArray(snapshot.tasks) && (snapshot.tasks.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+          setTasks(snapshot.tasks);
+        }
+        if (Array.isArray(snapshot.deadlines) && (snapshot.deadlines.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+          setDeadlines(snapshot.deadlines);
+        }
+        if (Array.isArray(snapshot.activities) && (snapshot.activities.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+          setActivities(snapshot.activities);
+        }
+        if (Array.isArray(snapshot.notifications) && (snapshot.notifications.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+          setNotifications(snapshot.notifications);
+        }
+        if (Array.isArray(snapshot.feeNotes) && (snapshot.feeNotes.length > 0 || (!snapshot.authRequired && !snapshot.serverUnconfigured))) {
+          setFeeNotes(snapshot.feeNotes);
+        }
       } catch (err) {
         console.warn('[App] Direct cloud data fetch error, maintaining cached store:', err);
       }
@@ -484,7 +532,7 @@ export default function App() {
     return () => {
       isCancelled = true;
     };
-  }, [isAuthenticated, currentAdvocate.id, currentAdvocate.role]);
+  }, [isAuthenticated, currentAdvocate.id, currentAdvocate.role, JSON.stringify(currentAdvocate.permissions || {})]);
 
   // Active Supabase Realtime Subscriptions via ChambersCloudService
   useEffect(() => {
@@ -925,14 +973,7 @@ export default function App() {
   const scopedTasksForCount = (isManagingAdvocate
     ? tasks
     : tasks.filter((t) => isTaskVisibleToUser(t, currentAdvocate, matters))
-  ).filter(
-    (t) =>
-      t &&
-      t.id !== 'tsk-1' &&
-      t.id !== 'tsk-4' &&
-      !t.title?.includes('Draft Replying Affidavit on Injunction Notice of Motion') &&
-      !t.title?.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry')
-  );
+  ).filter((t) => !isDummyTask(t));
   const pendingTasksCount = scopedTasksForCount.filter((t) => {
     const s = (t.status || '').toLowerCase();
     return s !== 'completed' && s !== 'closed';

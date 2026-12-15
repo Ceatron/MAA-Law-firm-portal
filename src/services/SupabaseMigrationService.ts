@@ -545,19 +545,15 @@ export class SupabaseMigrationService {
           (rec) =>
             rec &&
             rec.referenceNumber !== 'MAA/CIV/2026/735' &&
-            !rec.referenceNumber?.includes('735') &&
             rec.id !== 'mat-dummy-735'
         );
       } else if (key === 'tasks') {
         rawRecords = rawRecords.filter(
           (rec) =>
             rec &&
-            rec.id !== 'tsk-1' &&
-            rec.id !== 'tsk-4' &&
             !rec.title?.includes('Draft Replying Affidavit on Injunction Notice of Motion') &&
             !rec.title?.includes('E-file Hearing Bundle on CTS and Serve Milimani Commercial Registry') &&
-            rec.matterRef !== 'MAA/CIV/2026/735' &&
-            !rec.matterRef?.includes('735')
+            rec.matterRef !== 'MAA/CIV/2026/735'
         );
       }
 

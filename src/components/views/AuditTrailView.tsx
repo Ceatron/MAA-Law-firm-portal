@@ -52,24 +52,16 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({
   const [viewMode, setViewMode] = useState<'table' | 'timeline'>('table');
   const [selectedActivityForModal, setSelectedActivityForModal] = useState<ActivityLog | null>(null);
 
-  // Filter out any test matter or mock reference containing 735 or MAA/CIV/2026/735
+  // Filter out legacy test matter MAA/CIV/2026/735
   const sanitizedActivities = useMemo(() => {
     return activities.filter(
-      (act) =>
-        act &&
-        act.matterRef !== 'MAA/CIV/2026/735' &&
-        !act.matterRef?.includes('735') &&
-        !act.description?.includes('735') &&
-        !act.title?.includes('735')
+      (act) => act && act.matterRef !== 'MAA/CIV/2026/735'
     );
   }, [activities]);
 
   const sanitizedMatters = useMemo(() => {
     return matters.filter(
-      (m) =>
-        m &&
-        m.referenceNumber !== 'MAA/CIV/2026/735' &&
-        !m.referenceNumber?.includes('735')
+      (m) => m && m.id !== 'mat-dummy-735' && m.referenceNumber !== 'MAA/CIV/2026/735'
     );
   }, [matters]);
 
