@@ -234,6 +234,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       try {
         const loginRes = await fetch('/api/auth/login', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             identifier: matched ? matched.email : targetEmail,

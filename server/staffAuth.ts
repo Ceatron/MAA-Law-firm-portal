@@ -336,10 +336,61 @@ function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
+function parseCookieValue(req: Request, cookieName: string): string | null {
+  const rawCookie = req.headers.cookie;
+  if (!rawCookie || typeof rawCookie !== 'string') return null;
+  const pairs = rawCookie.split(';');
+  for (const pair of pairs) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = pair.slice(0, idx).trim();
+    if (key === cookieName) {
+      const val = pair.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function setSessionCookie(res: Response, req: Request, token: string): void {
+  const isHttps = Boolean(
+    req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https')
+  );
+  const attrs = [
+    `chambers_session=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=86400',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isHttps ? ['Secure'] : []),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(res: Response, req: Request): void {
+  const isHttps = Boolean(
+    req.secure || String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https')
+  );
+  const attrs = [
+    'chambers_session=',
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isHttps ? ['Secure'] : []),
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
 async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecord | null> {
   const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const cookieToken = parseCookieValue(req, 'chambers_session') || '';
+  const token = bearerToken || cookieToken;
   if (!token) return null;
 
   const roster = loadServerStaffStore();
@@ -361,7 +412,40 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
       const { data, error } = await supabase.auth.getUser(token);
       if (!error && data?.user?.email) {
         const userEmail = normalizeEmail(data.user.email);
-        return roster.find((s) => normalizeEmail(s.email) === userEmail) || null;
+        const rosterMatch = roster.find((s) => normalizeEmail(s.email) === userEmail) || null;
+        try {
+          const { data: staffRow } = await supabase
+            .from('staff_users')
+            .select('*')
+            .ilike('email', userEmail)
+            .maybeSingle();
+          if (staffRow) {
+            return {
+              id: String(staffRow.id || rosterMatch?.id || data.user.id),
+              name: staffRow.name || rosterMatch?.name || userEmail,
+              title: staffRow.title || rosterMatch?.title || staffRow.role || 'Advocate',
+              lskRollNo: staffRow.lsk_roll_no || rosterMatch?.lskRollNo || '',
+              avatar: staffRow.avatar || rosterMatch?.avatar || '/avatars/african_lawyer.jpg',
+              email: userEmail,
+              phone: staffRow.phone || rosterMatch?.phone || '',
+              practiceArea: staffRow.practice_area || rosterMatch?.practiceArea || 'Commercial Law',
+              activeCasesCount: Number(staffRow.active_cases_count || 0),
+              billableHoursThisMonth: Number(staffRow.billable_hours_this_month || 0),
+              billingRatePerHour: Number(staffRow.billing_rate_per_hour || 0),
+              role: staffRow.role || rosterMatch?.role || 'Advocate',
+              status: staffRow.status || rosterMatch?.status || 'Active',
+              joinedDate: staffRow.joined_date || rosterMatch?.joinedDate || '2024-01-01',
+              isDeveloper: Boolean(staffRow.is_developer ?? rosterMatch?.isDeveloper),
+              isSystemAdmin: Boolean(staffRow.is_system_admin ?? rosterMatch?.isSystemAdmin),
+              permissions: (staffRow.permissions && Object.keys(staffRow.permissions).length > 0)
+                ? staffRow.permissions
+                : rosterMatch?.permissions || {},
+            };
+          }
+        } catch {
+          // Fall back to roster match below
+        }
+        return rosterMatch;
       }
     } catch {
       return null;
@@ -523,6 +607,7 @@ export function registerStaffAuthRoutes(app: Express): void {
       }
 
       const token = signSessionToken(matched);
+      setSessionCookie(res, req, token);
       return res.json({
         success: true,
         token,
@@ -531,6 +616,11 @@ export function registerStaffAuthRoutes(app: Express): void {
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Authentication failed.' });
     }
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    clearSessionCookie(res, req);
+    return res.json({ success: true });
   });
 
   // Admin / Managing Advocate creates or updates a staff member

@@ -273,6 +273,7 @@ export default function App() {
         console.warn('[App] Supabase signOut notice:', err);
       }
     }
+    fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     clearInMemoryAuthToken();
     clearAuthSession();
     setIsAuthenticated(false);

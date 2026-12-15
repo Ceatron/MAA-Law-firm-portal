@@ -831,14 +831,33 @@ export class ChambersCloudService {
     }
   }
 
+  private static async getBestAuthToken(): Promise<string | null> {
+    const memoryToken = getInMemoryAuthToken();
+    if (memoryToken) return memoryToken;
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const { data } = await supabase.auth.getSession();
+        if (data?.session?.access_token) {
+          return data.session.access_token;
+        }
+      } catch {
+        // Ignore session retrieval errors
+      }
+    }
+    return null;
+  }
+
   private static async fetchMattersFromServer(): Promise<LegalMatter[] | null> {
-    const token = getInMemoryAuthToken();
-    if (!token) return null;
+    const token = await this.getBestAuthToken();
     try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
       const res = await fetch('/api/chambers/matters', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers,
       });
       if (!res.ok) return null;
       const data = await res.json();
@@ -862,13 +881,14 @@ export class ChambersCloudService {
     payments?: PaymentRecord[] | null;
     quotes?: Quotation[] | null;
   } | null> {
-    const token = getInMemoryAuthToken();
-    if (!token) return null;
+    const token = await this.getBestAuthToken();
     try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
       const res = await fetch('/api/chambers/workspace-snapshot', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers,
       });
       if (!res.ok) return null;
       const data = await res.json();
@@ -1268,8 +1288,11 @@ export class ChambersCloudService {
 
       if (mapped.length === 0) {
         const serverMatters = await this.fetchMattersFromServer();
-        if (serverMatters && serverMatters.length > 0) {
+        if (serverMatters !== null) {
           return serverMatters;
+        }
+        if (loadSavedMatters().length > 0) {
+          return null;
         }
       }
 
@@ -1283,7 +1306,7 @@ export class ChambersCloudService {
   static async upsertMatter(matter: LegalMatter): Promise<CloudOperationResult> {
     const supabase = getSupabaseClient();
     const payload = mapClientMatterToSupabase(matter);
-    const token = getInMemoryAuthToken();
+    const token = await this.getBestAuthToken();
 
     if (supabase && isSupabaseConfigured() && (await this.hasSupabaseSession(supabase))) {
       try {
@@ -1292,37 +1315,30 @@ export class ChambersCloudService {
           return { success: true };
         }
         console.error('[ChambersCloudService] upsertMatter failed:', { message: error.message, code: error.code, details: error.details, hint: error.hint });
-        if (!token) {
-          return { success: false, error: { message: error.message, code: error.code, details: error.details, hint: error.hint } };
-        }
       } catch (err: any) {
         console.error('[ChambersCloudService] upsertMatter exception:', err);
-        if (!token) {
-          return { success: false, error: { message: err?.message || 'Database operation failed.' } };
-        }
       }
     }
 
-    if (token) {
-      try {
-        const res = await fetch('/api/chambers/matters/upsert', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ payload }),
-        });
-        const data = await res.json().catch(() => null);
-        if (res.ok && data?.success) {
-          return { success: true };
-        }
-        if (res.status !== 503 && data?.error) {
-          return { success: false, error: { message: data.error } };
-        }
-      } catch {
-        // Ignore network errors if server fallback unavailable
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch('/api/chambers/matters/upsert', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ payload }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        return { success: true };
       }
+      if (res.status !== 503 && res.status !== 401 && data?.error) {
+        return { success: false, error: { message: data.error } };
+      }
+    } catch {
+      // Ignore network errors if server fallback unavailable
     }
 
     if (!supabase || !isSupabaseConfigured()) {
@@ -1333,7 +1349,7 @@ export class ChambersCloudService {
 
   static async deleteMatter(matterId: string): Promise<CloudOperationResult> {
     const supabase = getSupabaseClient();
-    const token = getInMemoryAuthToken();
+    const token = await this.getBestAuthToken();
 
     if (supabase && isSupabaseConfigured() && (await this.hasSupabaseSession(supabase))) {
       try {
@@ -1342,35 +1358,29 @@ export class ChambersCloudService {
           return { success: true };
         }
         console.error('[ChambersCloudService] deleteMatter failed:', { message: error.message, code: error.code, details: error.details, hint: error.hint });
-        if (!token) {
-          return { success: false, error: { message: error.message, code: error.code, details: error.details, hint: error.hint } };
-        }
       } catch (err: any) {
         console.error('[ChambersCloudService] deleteMatter exception:', err);
-        if (!token) {
-          return { success: false, error: { message: err?.message || 'Database operation failed.' } };
-        }
       }
     }
 
-    if (token) {
-      try {
-        const res = await fetch(`/api/chambers/matters/${encodeURIComponent(matterId)}`, {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        });
-        const data = await res.json().catch(() => null);
-        if (res.ok && data?.success) {
-          return { success: true };
-        }
-        if (res.status !== 503 && data?.error) {
-          return { success: false, error: { message: data.error } };
-        }
-      } catch {
-        // Ignore network errors
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch(`/api/chambers/matters/${encodeURIComponent(matterId)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers,
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        return { success: true };
       }
+      if (res.status !== 503 && res.status !== 401 && data?.error) {
+        return { success: false, error: { message: data.error } };
+      }
+    } catch {
+      // Ignore network errors
     }
 
     if (!supabase || !isSupabaseConfigured()) {
