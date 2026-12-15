@@ -16,15 +16,16 @@ import {
   Edit,
   Trash2,
 } from 'lucide-react';
-import { LegalMatter, MatterStatus, Advocate, MatterPriority } from '../types';
+import { LegalMatter, MatterStatus, Advocate, MatterPriority, TaskItem } from '../types';
 import { mockAdvocates } from '../data/mockData';
 import { isMatterVisibleToUser, canUserViewAll } from '../utils/visibilityRules';
 import { isSysAdminUser } from '../utils/staffStorage';
 
 interface MattersTableProps {
   matters: LegalMatter[];
+  tasks?: TaskItem[];
   onSelectMatter: (matter: LegalMatter) => void;
-  onOpenNewMatter: () => void;
+  onOpenNewMatter?: () => void;
   onUpdateMatterTags?: (matterId: string, tags: string[]) => void;
   onEditMatter?: (matter: LegalMatter) => void;
   currentAdvocate?: Advocate;
@@ -37,6 +38,7 @@ interface MattersTableProps {
 
 export const MattersTable: React.FC<MattersTableProps> = ({
   matters,
+  tasks = [],
   onSelectMatter,
   onOpenNewMatter,
   onUpdateMatterTags,
@@ -124,10 +126,10 @@ export const MattersTable: React.FC<MattersTableProps> = ({
 
   const scopedMatters = effectiveCanViewAll
     ? matters
-    : matters.filter((m) => isMatterVisibleToUser(m, currentAdvocate));
+    : matters.filter((m) => isMatterVisibleToUser(m, currentAdvocate, tasks));
 
   const validScopedMatters = scopedMatters.filter(
-    (m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !m.referenceNumber?.includes('735')
+    (m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !String(m.referenceNumber || '').includes('735')
   );
 
   // Discover any additional real practice areas dynamically from existing data
@@ -168,10 +170,10 @@ export const MattersTable: React.FC<MattersTableProps> = ({
 
     const matchesSearch =
       !searchTerm.trim() ||
-      m.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      m.referenceNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      m.clientName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      m.responsibleAdvocateName.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (m.title || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (m.referenceNumber || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (m.clientName || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (m.responsibleAdvocateName || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
       (m.courtDatePurpose && m.courtDatePurpose.toLowerCase().includes(searchTerm.toLowerCase())) ||
       (m.nextDeadlineDescription && m.nextDeadlineDescription.toLowerCase().includes(searchTerm.toLowerCase())) ||
       (m.nextDeadlineDate && m.nextDeadlineDate.toLowerCase().includes(searchTerm.toLowerCase())) ||
@@ -193,10 +195,10 @@ export const MattersTable: React.FC<MattersTableProps> = ({
       (m.nextDeadlineDescription && m.nextDeadlineDescription.toLowerCase().includes(selectedPurpose.toLowerCase()));
 
     const matchesStaff =
-      !isManagingAdvocate ||
+      !effectiveCanViewAll ||
       selectedStaffFilter === 'All' ||
       m.responsibleAdvocateId === selectedStaffFilter ||
-      m.responsibleAdvocateName.toLowerCase().includes(selectedStaffFilter.toLowerCase());
+      (m.responsibleAdvocateName || '').toLowerCase().includes(selectedStaffFilter.toLowerCase());
 
     return matchesSearch && matchesArea && matchesStatus && matchesPriority && matchesPurpose && matchesStaff;
   });

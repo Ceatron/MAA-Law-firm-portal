@@ -16,9 +16,12 @@ import {
   Briefcase,
   IdCard,
   Pencil,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 import { loadVisibleStaffRoster } from '../../utils/staffStorage';
-import { Client, LegalMatter } from '../../types';
+import { canUserAssignAndAddMatters } from '../../utils/visibilityRules';
+import { Advocate, Client, LegalMatter } from '../../types';
 import { DraggableModal } from '../common/DraggableModal';
 import { EditClientModal } from '../EditClientModal';
 
@@ -27,6 +30,7 @@ interface ClientsViewProps {
   onUpdateClients?: (clients: Client[]) => void;
   matters?: LegalMatter[];
   onOpenNewMatter?: () => void;
+  currentAdvocate?: Advocate;
 }
 
 export const ClientsView: React.FC<ClientsViewProps> = ({
@@ -34,10 +38,12 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   onUpdateClients,
   matters = [],
   onOpenNewMatter,
+  currentAdvocate,
 }) => {
   const [internalClients, setInternalClients] = useState<Client[]>([]);
   const staffList = loadVisibleStaffRoster();
   const clients = propClients !== undefined ? propClients : internalClients;
+  const canDeleteClient = !currentAdvocate || canUserAssignAndAddMatters(currentAdvocate);
 
   const updateClientsList = (newClients: Client[]) => {
     if (onUpdateClients) {
@@ -51,9 +57,10 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   const [clientTypeFilter, setClientTypeFilter] = useState<'All' | 'Individual' | 'Corporate'>('All');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Client Editing State
+  // Client Editing & Deleting State
   const [editingClient, setEditingClient] = useState<Client | null>(null);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [clientToDelete, setClientToDelete] = useState<Client | null>(null);
 
   // Client Creation Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -92,6 +99,14 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   const handleSaveEditedClient = (updatedClient: Client) => {
     updateClientsList(clients.map((c) => (c.id === updatedClient.id ? updatedClient : c)));
     showToast(`Client '${updatedClient.name}' updated successfully.`);
+  };
+
+  const handleConfirmDeleteClient = () => {
+    if (!clientToDelete) return;
+    const deletedName = clientToDelete.name;
+    updateClientsList(clients.filter((c) => c.id !== clientToDelete.id));
+    setClientToDelete(null);
+    showToast(`Client '${deletedName}' deleted successfully.`);
   };
 
   const handleOpenModal = (type: 'Individual' | 'Corporate') => {
@@ -157,11 +172,12 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   };
 
   const filteredClients = clients.filter((c) => {
+    const q = search.toLowerCase();
     const matchesSearch =
-      c.name.toLowerCase().includes(search.toLowerCase()) ||
-      c.industry.toLowerCase().includes(search.toLowerCase()) ||
-      c.city.toLowerCase().includes(search.toLowerCase()) ||
-      (c.contactPerson && c.contactPerson.toLowerCase().includes(search.toLowerCase()));
+      (c.name || '').toLowerCase().includes(q) ||
+      (c.industry || '').toLowerCase().includes(q) ||
+      (c.city || '').toLowerCase().includes(q) ||
+      (c.contactPerson && c.contactPerson.toLowerCase().includes(q));
 
     const matchesType =
       clientTypeFilter === 'All' ||
@@ -305,7 +321,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                 {filteredClients.map((client) => {
                   const isIndividual = client.type === 'Individual';
                   const clientMatters = matters.filter(
-                    (m) => m.clientId === client.id || m.clientName.toLowerCase() === client.name.toLowerCase()
+                    (m) =>
+                      m.clientId === client.id ||
+                      (m.clientName || '').toLowerCase() === (client.name || '').toLowerCase()
                   );
                   const activeCasesCount = clientMatters.length > 0 ? clientMatters.length : client.activeMattersCount;
 
@@ -389,6 +407,19 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                             <Pencil className="h-3 w-3 text-stone-500" />
                             <span>Edit</span>
                           </button>
+
+                          {canDeleteClient && (
+                            <button
+                              type="button"
+                              id={`delete-client-btn-${client.id}`}
+                              onClick={() => setClientToDelete(client)}
+                              className="inline-flex items-center gap-1 rounded border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 transition-colors cursor-pointer shadow-2xs"
+                              title="Delete client record"
+                            >
+                              <Trash2 className="h-3 w-3 text-rose-600" />
+                              <span>Delete</span>
+                            </button>
+                          )}
 
                           {onOpenNewMatter && (
                             <button
@@ -780,6 +811,76 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
         onClose={() => setIsEditModalOpen(false)}
         onSave={handleSaveEditedClient}
       />
+
+      {/* DELETE CLIENT CONFIRMATION MODAL */}
+      {clientToDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+          <div className="w-full max-w-md rounded-2xl border border-rose-200 bg-white p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3 text-rose-700">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-rose-100 shrink-0">
+                <Trash2 className="h-5 w-5 text-rose-600" />
+              </div>
+              <div>
+                <h3 className="font-serif-title font-bold text-slate-900 text-base">
+                  Delete Client Record
+                </h3>
+                <p className="text-xs text-rose-600 font-semibold">
+                  Permanent removal from client directory
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-rose-100 bg-rose-50/60 p-3.5 text-xs text-slate-700 space-y-1.5">
+              <p className="font-semibold text-slate-900">
+                Are you sure you want to delete this client?
+              </p>
+              <p className="font-semibold text-slate-800">
+                {clientToDelete.name} ({clientToDelete.type})
+              </p>
+              {(() => {
+                const linkedCount = matters.filter(
+                  (m) =>
+                    m.clientId === clientToDelete.id ||
+                    (m.clientName || '').toLowerCase() === (clientToDelete.name || '').toLowerCase()
+                ).length;
+                if (linkedCount > 0) {
+                  return (
+                    <p className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 pt-1">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+                      <span>
+                        This client is linked to {linkedCount} {linkedCount === 1 ? 'matter' : 'matters'} (existing matter files will remain intact).
+                      </span>
+                    </p>
+                  );
+                }
+                return null;
+              })()}
+            </div>
+
+            <p className="text-xs text-slate-500 leading-relaxed">
+              This action removes the client profile from the chambers directory and cloud database. This cannot be undone.
+            </p>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setClientToDelete(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="btn-confirm-delete-client"
+                onClick={handleConfirmDeleteClient}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-rose-700 transition cursor-pointer"
+              >
+                Yes, Delete Client
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

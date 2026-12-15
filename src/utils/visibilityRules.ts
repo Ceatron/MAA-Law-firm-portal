@@ -55,6 +55,7 @@ export const canUserViewAll = (adv?: Advocate | null): boolean => {
     roleLower === 'system admin' ||
     roleLower === 'system administrator' ||
     roleLower === 'managing advocate' ||
+    roleLower === 'managing partner' ||
     titleLower.includes('managing') ||
     titleLower.includes('system admin') ||
     titleLower.includes('sys admin') ||
@@ -79,6 +80,7 @@ export const canUserAssignAndAddMatters = (adv?: Advocate | null): boolean => {
     roleLower === 'system admin' ||
     roleLower === 'system administrator' ||
     roleLower === 'managing advocate' ||
+    roleLower === 'managing partner' ||
     titleLower.includes('managing') ||
     titleLower.includes('system admin') ||
     titleLower.includes('sys admin')

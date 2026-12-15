@@ -14,6 +14,7 @@
  */
 
 import { getSupabaseClient, isSupabaseConfigured } from '../utils/supabaseClient';
+import { getInMemoryAuthToken } from '../utils/authTokenMemory';
 import { canUserViewAll } from '../utils/visibilityRules';
 import {
   loadSavedMatters,
@@ -820,6 +821,36 @@ export function mapClientLeaveBalanceToSupabase(lb: LeaveBalance): any {
 // ============================================================================
 
 export class ChambersCloudService {
+  private static async hasSupabaseSession(supabase: any): Promise<boolean> {
+    if (!supabase) return false;
+    try {
+      const { data } = await supabase.auth.getSession();
+      return Boolean(data?.session?.user);
+    } catch {
+      return false;
+    }
+  }
+
+  private static async fetchMattersFromServer(): Promise<LegalMatter[] | null> {
+    const token = getInMemoryAuthToken();
+    if (!token) return null;
+    try {
+      const res = await fetch('/api/chambers/matters', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.matters)) {
+        return data.matters as LegalMatter[];
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Subscribe to live database changes across ALL legal practice tables via Supabase Realtime.
    * Updates regional application storage and emits custom events upon mutations.
@@ -1161,87 +1192,167 @@ export class ChambersCloudService {
   // ==========================================================================
   static async fetchMatters(user: Advocate): Promise<LegalMatter[] | null> {
     const supabase = getSupabaseClient();
-    if (!supabase || !isSupabaseConfigured()) return null;
+
+    if (!supabase || !isSupabaseConfigured()) {
+      return this.fetchMattersFromServer();
+    }
 
     try {
-      let query = supabase.from('matters').select('*');
-
-      if (!canUserViewAll(user)) {
-        query = query.or(
-          `responsible_advocate_id.eq.${user.id},created_by_advocate_id.eq.${user.id},responsible_advocate_name.ilike.%${user.name}%`
-        );
+      const hasSession = await this.hasSupabaseSession(supabase);
+      if (!hasSession) {
+        // Without a Supabase Auth session, PostgREST RLS runs as 'anon' and silently returns []
+        // Fall back to authenticated server endpoint (or return null to preserve local cache).
+        return this.fetchMattersFromServer();
       }
 
-      const { data, error } = await query.order('created_date', { ascending: false });
+      let { data, error } = await supabase
+        .from('matters')
+        .select('*')
+        .order('created_date', { ascending: false });
+
+      if (error) {
+        console.warn('[ChambersCloudService] fetchMatters ordered query notice, retrying plain select:', error.message);
+        const fallback = await supabase.from('matters').select('*');
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) {
         console.warn('[ChambersCloudService] fetchMatters query error:', error.message);
-        return null;
+        return this.fetchMattersFromServer();
       }
 
-      return (data || []).map(mapSupabaseMatterToClient);
+      const mapped = (data || [])
+        .map(mapSupabaseMatterToClient)
+        .filter((m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !String(m.referenceNumber || '').includes('735'));
+
+      if (mapped.length === 0) {
+        const serverMatters = await this.fetchMattersFromServer();
+        if (serverMatters && serverMatters.length > 0) {
+          return serverMatters;
+        }
+      }
+
+      return mapped;
     } catch (err) {
       console.error('[ChambersCloudService] fetchMatters exception:', err);
-      return null;
+      return this.fetchMattersFromServer();
     }
   }
 
   static async upsertMatter(matter: LegalMatter): Promise<CloudOperationResult> {
     const supabase = getSupabaseClient();
-    if (!supabase || !isSupabaseConfigured()) return { success: false, error: { message: 'Supabase client is not configured or offline.' } };
+    const payload = mapClientMatterToSupabase(matter);
+    const token = getInMemoryAuthToken();
 
-    try {
-      const payload = mapClientMatterToSupabase(matter);
-      const { error } = await supabase.from('matters').upsert(payload, { onConflict: 'id' });
-
-      if (error) {
+    if (supabase && isSupabaseConfigured() && (await this.hasSupabaseSession(supabase))) {
+      try {
+        const { error } = await supabase.from('matters').upsert(payload, { onConflict: 'id' });
+        if (!error) {
+          return { success: true };
+        }
         console.error('[ChambersCloudService] upsertMatter failed:', { message: error.message, code: error.code, details: error.details, hint: error.hint });
-        return { success: false, error: { message: error.message, code: error.code, details: error.details, hint: error.hint } };
+        if (!token) {
+          return { success: false, error: { message: error.message, code: error.code, details: error.details, hint: error.hint } };
+        }
+      } catch (err: any) {
+        console.error('[ChambersCloudService] upsertMatter exception:', err);
+        if (!token) {
+          return { success: false, error: { message: err?.message || 'Database operation failed.' } };
+        }
       }
-      return { success: true };
-    } catch (err) {
-      console.error('[ChambersCloudService] upsertMatter exception:', err);
-      return { success: false, error: { message: (typeof err !== 'undefined' && err?.message) ? err.message : 'Database operation failed.' } };
     }
+
+    if (token) {
+      try {
+        const res = await fetch('/api/chambers/matters/upsert', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ payload }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          return { success: true };
+        }
+        if (res.status !== 503 && data?.error) {
+          return { success: false, error: { message: data.error } };
+        }
+      } catch {
+        // Ignore network errors if server fallback unavailable
+      }
+    }
+
+    if (!supabase || !isSupabaseConfigured()) {
+      return { success: false, error: { message: 'Supabase client is not configured or offline.' } };
+    }
+    return { success: false, error: { message: 'Authentication session required to sync matter to cloud.' } };
   }
 
   static async deleteMatter(matterId: string): Promise<CloudOperationResult> {
     const supabase = getSupabaseClient();
-    if (!supabase || !isSupabaseConfigured()) return { success: false, error: { message: 'Supabase client is not configured or offline.' } };
+    const token = getInMemoryAuthToken();
 
-    try {
-      const { error } = await supabase.from('matters').delete().eq('id', matterId);
-      if (error) {
+    if (supabase && isSupabaseConfigured() && (await this.hasSupabaseSession(supabase))) {
+      try {
+        const { error } = await supabase.from('matters').delete().eq('id', matterId);
+        if (!error) {
+          return { success: true };
+        }
         console.error('[ChambersCloudService] deleteMatter failed:', { message: error.message, code: error.code, details: error.details, hint: error.hint });
-        return { success: false, error: { message: error.message, code: error.code, details: error.details, hint: error.hint } };
+        if (!token) {
+          return { success: false, error: { message: error.message, code: error.code, details: error.details, hint: error.hint } };
+        }
+      } catch (err: any) {
+        console.error('[ChambersCloudService] deleteMatter exception:', err);
+        if (!token) {
+          return { success: false, error: { message: err?.message || 'Database operation failed.' } };
+        }
       }
-      return { success: true };
-    } catch (err) {
-      console.error('[ChambersCloudService] deleteMatter exception:', err);
-      return { success: false, error: { message: (typeof err !== 'undefined' && err?.message) ? err.message : 'Database operation failed.' } };
     }
+
+    if (token) {
+      try {
+        const res = await fetch(`/api/chambers/matters/${encodeURIComponent(matterId)}`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          return { success: true };
+        }
+        if (res.status !== 503 && data?.error) {
+          return { success: false, error: { message: data.error } };
+        }
+      } catch {
+        // Ignore network errors
+      }
+    }
+
+    if (!supabase || !isSupabaseConfigured()) {
+      return { success: false, error: { message: 'Supabase client is not configured or offline.' } };
+    }
+    return { success: false, error: { message: 'Authentication session required to delete matter from cloud.' } };
   }
 
   // ==========================================================================
   // TASKS CRUD
   // ==========================================================================
-  static async fetchTasks(user: Advocate, userMatters?: LegalMatter[]): Promise<TaskItem[] | null> {
+  static async fetchTasks(_user: Advocate, _userMatters?: LegalMatter[]): Promise<TaskItem[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      let query = supabase.from('tasks').select('*');
-
-      if (!canUserViewAll(user)) {
-        const safeName = (user.name || '').replace(/[%,()]/g, '').trim();
-        query = query.or(`assigned_to.ilike.%${safeName}%,created_by.ilike.%${safeName}%`);
-      }
-
-      const { data, error } = await query.order('due_date', { ascending: true });
+      const { data, error } = await supabase.from('tasks').select('*').order('due_date', { ascending: true });
 
       if (error) {
-        console.warn('[ChambersCloudService] fetchTasks query notice, falling back to base select:', error.message);
-        const { data: allData, error: allErr } = await supabase.from('tasks').select('*').order('due_date', { ascending: true });
+        console.warn('[ChambersCloudService] fetchTasks query notice, falling back to plain select:', error.message);
+        const { data: allData, error: allErr } = await supabase.from('tasks').select('*');
         if (allErr) {
           console.error('[ChambersCloudService] fetchTasks fallback failed:', allErr.message);
           return null;
@@ -1321,6 +1432,7 @@ export class ChambersCloudService {
   static async fetchClients(): Promise<Client[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1379,18 +1491,13 @@ export class ChambersCloudService {
   // ==========================================================================
   // DEADLINES CRUD
   // ==========================================================================
-  static async fetchDeadlines(user?: Advocate): Promise<DeadlineItem[] | null> {
+  static async fetchDeadlines(_user?: Advocate): Promise<DeadlineItem[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
-      let query = supabase.from('deadlines').select('*');
-
-      if (user && !canUserViewAll(user)) {
-        query = query.or(`advocate_name.ilike.%${user.name}%`);
-      }
-
-      const { data, error } = await query.order('due_date', { ascending: true });
+      const { data, error } = await supabase.from('deadlines').select('*').order('due_date', { ascending: true });
 
       if (error) {
         console.warn('[ChambersCloudService] fetchDeadlines error:', error.message);
@@ -1446,6 +1553,7 @@ export class ChambersCloudService {
   static async fetchActivities(): Promise<ActivityLog[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1508,6 +1616,7 @@ export class ChambersCloudService {
   static async fetchNotifications(recipientEmail?: string): Promise<NotificationItem[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       let query = supabase.from('notifications').select('*');
@@ -1593,6 +1702,7 @@ export class ChambersCloudService {
   static async fetchFeeNotes(): Promise<FeeNote[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1654,6 +1764,7 @@ export class ChambersCloudService {
   static async fetchPayments(): Promise<PaymentRecord[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1715,6 +1826,7 @@ export class ChambersCloudService {
   static async fetchQuotes(): Promise<Quotation[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1776,6 +1888,7 @@ export class ChambersCloudService {
   static async fetchDocuments(): Promise<DocumentItem[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1834,6 +1947,7 @@ export class ChambersCloudService {
   static async fetchFolders(): Promise<DocumentFolder[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1892,6 +2006,7 @@ export class ChambersCloudService {
   static async fetchDrafts(): Promise<DocumentDraft[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -1953,6 +2068,7 @@ export class ChambersCloudService {
   static async fetchOnboardings(): Promise<ClientOnboardingSubmission[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -2014,6 +2130,7 @@ export class ChambersCloudService {
   static async fetchTimeEntries(matterId?: string): Promise<TimeEntry[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       let query = supabase.from('time_entries').select('*');
@@ -2076,6 +2193,7 @@ export class ChambersCloudService {
   static async fetchLeaveRequests(): Promise<LeaveRequest[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase
@@ -2134,6 +2252,7 @@ export class ChambersCloudService {
   static async fetchLeaveBalances(): Promise<LeaveBalance[] | null> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) return null;
+    if (!(await this.hasSupabaseSession(supabase))) return null;
 
     try {
       const { data, error } = await supabase

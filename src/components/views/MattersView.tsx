@@ -3,6 +3,7 @@ import {
   LegalMatter,
   Advocate,
   Client,
+  TaskItem,
 } from '../../types';
 import { loadVisibleStaffRoster } from '../../utils/staffStorage';
 import { isMatterVisibleToUser, canUserViewAll } from '../../utils/visibilityRules';
@@ -15,8 +16,9 @@ import { EditMatterModal } from '../EditMatterModal';
 interface MattersViewProps {
   matters: LegalMatter[];
   clients?: Client[];
+  tasks?: TaskItem[];
   onSelectMatter: (matter: LegalMatter) => void;
-  onOpenNewMatter: () => void;
+  onOpenNewMatter?: () => void;
   onUpdateMatter?: (updatedMatter: LegalMatter) => void;
   onUpdateMatterTags?: (matterId: string, tags: string[]) => void;
   currentAdvocate?: Advocate;
@@ -28,6 +30,7 @@ interface MattersViewProps {
 export const MattersView: React.FC<MattersViewProps> = ({
   matters,
   clients = [],
+  tasks = [],
   onSelectMatter,
   onOpenNewMatter,
   onUpdateMatter,
@@ -53,10 +56,10 @@ export const MattersView: React.FC<MattersViewProps> = ({
   const effectiveCanViewAll = isManagingAdvocate || canUserViewAll(currentAdvocate);
   const userActiveMatters = effectiveCanViewAll
     ? activeMatters
-    : activeMatters.filter((m) => isMatterVisibleToUser(m, currentAdvocate));
+    : activeMatters.filter((m) => isMatterVisibleToUser(m, currentAdvocate, tasks));
   const userArchivedMatters = effectiveCanViewAll
     ? archivedMatters
-    : archivedMatters.filter((m) => isMatterVisibleToUser(m, currentAdvocate));
+    : archivedMatters.filter((m) => isMatterVisibleToUser(m, currentAdvocate, tasks));
 
   return (
     <div className="space-y-6">
@@ -80,13 +83,15 @@ export const MattersView: React.FC<MattersViewProps> = ({
           >
             Export PDF
           </button>
-          <button
-            type="button"
-            onClick={onOpenNewMatter}
-            className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-slate-800 transition cursor-pointer"
-          >
-            New matter
-          </button>
+          {onOpenNewMatter && (
+            <button
+              type="button"
+              onClick={onOpenNewMatter}
+              className="rounded-lg bg-slate-950 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-slate-800 transition cursor-pointer"
+            >
+              New matter
+            </button>
+          )}
         </div>
       </div>
 
@@ -149,6 +154,7 @@ export const MattersView: React.FC<MattersViewProps> = ({
       {mattersSubView === 'all' && (
         <MattersTable
           matters={activeMatters}
+          tasks={tasks}
           onSelectMatter={onSelectMatter}
           onOpenNewMatter={onOpenNewMatter}
           onUpdateMatterTags={onUpdateMatterTags}
@@ -165,6 +171,7 @@ export const MattersView: React.FC<MattersViewProps> = ({
         <div className="space-y-4 animate-in fade-in duration-150">
           <MattersTable
             matters={archivedMatters}
+            tasks={tasks}
             onSelectMatter={onSelectMatter}
             onOpenNewMatter={onOpenNewMatter}
             onUpdateMatterTags={onUpdateMatterTags}
@@ -185,6 +192,7 @@ export const MattersView: React.FC<MattersViewProps> = ({
           <WorkloadChart advocates={allAdvocates} />
           <MattersTable
             matters={activeMatters}
+            tasks={tasks}
             onSelectMatter={onSelectMatter}
             onOpenNewMatter={onOpenNewMatter}
             onUpdateMatterTags={onUpdateMatterTags}

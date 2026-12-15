@@ -74,7 +74,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const userMatters = effectiveCanViewAll
     ? matters.filter((m) => m.status !== 'Archived')
     : matters.filter(
-        (m) => m.status !== 'Archived' && isMatterVisibleToUser(m, currentAdvocate)
+        (m) => m.status !== 'Archived' && isMatterVisibleToUser(m, currentAdvocate, tasks)
       );
 
   const activeMatters = userMatters;

@@ -50,25 +50,25 @@ import {
 import { clearInMemoryAuthToken } from './utils/authTokenMemory';
 import {
   loadSavedMatters,
-  saveStoredMatters,
+  saveStoredMattersCache,
   persistSingleMatter,
   deleteStoredMatter,
   loadSavedClients,
-  saveStoredClients,
+  saveStoredClientsCache,
   persistSingleClient,
   deleteStoredClient,
   loadSavedTasks,
-  saveStoredTasks,
+  saveStoredTasksCache,
   persistSingleTask,
   deleteStoredTask,
   loadSavedDeadlines,
-  saveStoredDeadlines,
+  saveStoredDeadlinesCache,
   persistSingleDeadline,
   deleteStoredDeadline,
   loadSavedActivities,
-  saveStoredActivities,
+  saveStoredActivitiesCache,
   loadSavedNotifications,
-  saveStoredNotifications,
+  saveStoredNotificationsCache,
   loadSavedFeeNotes,
   isDummyFeeNote,
   isDummyPayment,
@@ -393,42 +393,43 @@ export default function App() {
     } catch {}
   }, []);
 
-  // Automatically sync datasets to persistent local storage whenever changed
+  // Automatically keep localStorage cache synced quietly when datasets change
   useEffect(() => {
-    saveStoredMatters(matters);
+    saveStoredMattersCache(matters, true);
   }, [matters]);
 
   useEffect(() => {
-    saveStoredClients(clients);
+    saveStoredClientsCache(clients, true);
   }, [clients]);
 
   useEffect(() => {
-    saveStoredTasks(tasks);
+    saveStoredTasksCache(tasks, true);
   }, [tasks]);
 
   useEffect(() => {
-    saveStoredDeadlines(deadlines);
+    saveStoredDeadlinesCache(deadlines, true);
   }, [deadlines]);
 
   useEffect(() => {
-    saveStoredActivities(activities);
+    saveStoredActivitiesCache(activities, true);
   }, [activities]);
 
   useEffect(() => {
-    saveStoredNotifications(notifications);
+    saveStoredNotificationsCache(notifications, true);
   }, [notifications]);
 
   // Central Chambers Direct Cloud Data Initialization with Role-Scoping
   useEffect(() => {
+    if (!isAuthenticated) return;
     let isCancelled = false;
 
     const loadCloudData = async () => {
       // Auto-migrate local storage data on first boot if not already migrated
-      SupabaseMigrationService.autoMigrateOnFirstBoot().catch((err) =>
-        console.warn('[App] First boot migration check notice:', err)
-      );
-
-      if (!isSupabaseConfigured()) return;
+      if (isSupabaseConfigured()) {
+        SupabaseMigrationService.autoMigrateOnFirstBoot().catch((err) =>
+          console.warn('[App] First boot migration check notice:', err)
+        );
+      }
 
       try {
         const snapshot = await syncAllChambersDataFromCloud(currentAdvocate);
@@ -452,7 +453,7 @@ export default function App() {
     return () => {
       isCancelled = true;
     };
-  }, [currentAdvocate.id, currentAdvocate.role]);
+  }, [isAuthenticated, currentAdvocate.id, currentAdvocate.role]);
 
   // Active Supabase Realtime Subscriptions via ChambersCloudService
   useEffect(() => {
@@ -770,16 +771,22 @@ export default function App() {
   };
 
   const handleUpdateTasks = (updater: TaskItem[] | ((prev: TaskItem[]) => TaskItem[])) => {
-    setTasks((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      const nextIds = new Set(next.map((t) => t.id));
-      prev.forEach((t) => {
-        if (!nextIds.has(t.id)) {
-          deleteStoredTask(t.id).catch((err) => console.error('[App] Failed to delete task:', err));
-        }
-      });
-      next.forEach((t) => persistSingleTask(t).catch((err) => console.error('[App] Failed to persist task:', err)));
-      return next;
+    const prev = tasks;
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    setTasks(next);
+
+    const nextIds = new Set(next.map((t) => t.id));
+    const prevById = new Map(prev.map((t) => [t.id, t]));
+    prev.forEach((t) => {
+      if (!nextIds.has(t.id)) {
+        deleteStoredTask(t.id).catch((err) => console.error('[App] Failed to delete task:', err));
+      }
+    });
+    next.forEach((t) => {
+      const old = prevById.get(t.id);
+      if (!old || old !== t) {
+        persistSingleTask(t).catch((err) => console.error('[App] Failed to persist task:', err));
+      }
     });
   };
 
@@ -796,16 +803,28 @@ export default function App() {
   };
 
   const handleUpdateClients = (updater: Client[] | ((prev: Client[]) => Client[])) => {
-    setClients((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      const nextIds = new Set(next.map((c) => c.id));
-      prev.forEach((c) => {
-        if (!nextIds.has(c.id)) {
-          deleteStoredClient(c.id).catch((err) => console.error('[App] Failed to delete client:', err));
-        }
-      });
-      next.forEach((c) => persistSingleClient(c).catch((err) => console.error('[App] Failed to persist client:', err)));
-      return next;
+    const prev = clients;
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    setClients(next);
+
+    const nextIds = new Set(next.map((c) => c.id));
+    const prevById = new Map(prev.map((c) => [c.id, c]));
+    prev.forEach((c) => {
+      if (!nextIds.has(c.id)) {
+        deleteStoredClient(c.id).catch((err) => {
+          console.error('[App] Failed to delete client:', err);
+          toast.error(`Failed to delete client from cloud: ${err.message || 'Database error'}`);
+        });
+      }
+    });
+    next.forEach((c) => {
+      const old = prevById.get(c.id);
+      if (!old || old !== c) {
+        persistSingleClient(c).catch((err) => {
+          console.error('[App] Failed to persist client:', err);
+          toast.error(`Failed to save client to cloud: ${err.message || 'Database error'}`);
+        });
+      }
     });
   };
 
@@ -948,6 +967,7 @@ export default function App() {
             <MattersView
               matters={matters}
               clients={clients}
+              tasks={tasks}
               onSelectMatter={(m) => setSelectedMatter(m)}
               onOpenNewMatter={canAssignMatters ? () => setIsNewMatterOpen(true) : undefined}
               onUpdateMatter={handleUpdateMatter}

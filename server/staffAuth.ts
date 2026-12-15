@@ -658,4 +658,298 @@ export function registerStaffAuthRoutes(app: Express): void {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to update password.' });
     }
   });
+
+  // ============================================================================
+  // AUTHENTICATED CHAMBERS DATA FALLBACK ROUTES (WHEN SUPABASE AUTH JWT IS ABSENT)
+  // ============================================================================
+  const cleanServerName = (name?: string | null): string => {
+    if (!name || typeof name !== 'string') return '';
+    return name
+      .replace(/^(Adv\.?|Advocate|Dr\.?|Mr\.?|Mrs\.?|Ms\.?|Miss|Senior\s+Counsel|SC|Hon\.?)\s+/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  };
+
+  const serverNamesMatch = (a?: string | null, b?: string | null): boolean => {
+    const ca = cleanServerName(a);
+    const cb = cleanServerName(b);
+    if (!ca || !cb) return false;
+    return ca === cb || ca.includes(cb) || cb.includes(ca);
+  };
+
+  const canServerViewAllMatters = (caller: ServerStaffRecord): boolean => {
+    const roleLower = (caller.role || '').toLowerCase();
+    const titleLower = (caller.title || '').toLowerCase();
+    return Boolean(
+      caller.id === 'dev-admin' ||
+      caller.id === 'adv-1' ||
+      caller.isDeveloper ||
+      caller.isSystemAdmin ||
+      roleLower === 'system admin' ||
+      roleLower === 'system administrator' ||
+      roleLower === 'managing advocate' ||
+      roleLower === 'managing partner' ||
+      titleLower.includes('managing') ||
+      titleLower.includes('system admin') ||
+      caller.permissions?.canViewAllMatters
+    );
+  };
+
+  const canServerDeleteMatters = (caller: ServerStaffRecord): boolean => {
+    const roleLower = (caller.role || '').toLowerCase();
+    const titleLower = (caller.title || '').toLowerCase();
+    return Boolean(
+      caller.id === 'dev-admin' ||
+      caller.id === 'adv-1' ||
+      caller.isDeveloper ||
+      caller.isSystemAdmin ||
+      roleLower === 'system admin' ||
+      roleLower === 'system administrator' ||
+      roleLower === 'managing advocate' ||
+      roleLower === 'managing partner' ||
+      titleLower.includes('managing')
+    );
+  };
+
+  const mapServerMatterRow = (row: any) => ({
+    id: String(row.id),
+    referenceNumber: row.reference_number || row.id,
+    title: row.title || 'Untitled Matter',
+    clientName: row.client_name || '',
+    clientId: row.client_id || '',
+    practiceArea: row.practice_area || 'Civil Litigation',
+    courtRegistry: row.court_registry || undefined,
+    courtCaseNumber: row.court_case_number || undefined,
+    ctsFilingId: row.cts_filing_id || undefined,
+    responsibleAdvocateId: row.responsible_advocate_id || '',
+    responsibleAdvocateName: row.responsible_advocate_name || '',
+    status: row.status || 'Active - In Court',
+    nextDeadlineDate: row.next_deadline_date || '',
+    nextDeadlineDescription: row.next_deadline_description || '',
+    nextCourtDate: row.next_court_date || row.next_deadline_date || '',
+    courtDatePurpose: row.court_date_purpose || undefined,
+    estimatedFeeKES: Number(row.estimated_fee_kes || 0),
+    feeToBeDiscussedLater: Boolean(row.fee_to_be_discussed_later),
+    feeNotes: row.fee_notes || '',
+    billedKES: Number(row.billed_kes || 0),
+    paidKES: Number(row.paid_kes || 0),
+    createdDate: row.created_date || row.created_at || new Date().toISOString(),
+    lodgedDate: row.lodged_date || undefined,
+    description: row.description || '',
+    priority: row.priority || 'Medium',
+    documentsCount: Number(row.documents_count || 0),
+    opposingParty: row.opposing_party || '',
+    conflictCheckStatus: row.conflict_check_status || 'Cleared',
+    conflictCertificateRef: row.conflict_certificate_ref || '',
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    archivedAt: row.archived_at || undefined,
+    archivedBy: row.archived_by || undefined,
+    archiveReason: row.archive_reason || undefined,
+    createdByAdvocateId: row.created_by_advocate_id || undefined,
+    createdByName: row.created_by_name || undefined,
+  });
+
+  app.get('/api/chambers/matters', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!caller) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({
+          success: false,
+          configured: false,
+          error: 'Server database connection is not configured.',
+        });
+      }
+
+      let rows: any[] | null = null;
+      const ordered = await supabase.from('matters').select('*').order('created_date', { ascending: false });
+      if (!ordered.error) {
+        rows = ordered.data || [];
+      } else {
+        const plain = await supabase.from('matters').select('*');
+        if (plain.error) {
+          return res.status(500).json({ success: false, error: plain.error.message });
+        }
+        rows = plain.data || [];
+      }
+
+      const mapped = rows
+        .map(mapServerMatterRow)
+        .filter((m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !String(m.referenceNumber || '').includes('735'));
+
+      if (canServerViewAllMatters(caller)) {
+        return res.json({ success: true, matters: mapped });
+      }
+
+      // Include task-assigned matters for non-admin advocates
+      const assignedMatterIds = new Set<string>();
+      try {
+        const { data: taskRows } = await supabase.from('tasks').select('matter_id, assigned_to, assigned_to_id, assigned_to_email, created_by, created_by_id');
+        if (Array.isArray(taskRows)) {
+          for (const t of taskRows) {
+            const isMine =
+              (t.assigned_to_id && t.assigned_to_id === caller.id) ||
+              (t.created_by_id && t.created_by_id === caller.id) ||
+              (t.assigned_to_email && normalizeEmail(t.assigned_to_email) === normalizeEmail(caller.email)) ||
+              serverNamesMatch(t.assigned_to, caller.name) ||
+              serverNamesMatch(t.created_by, caller.name);
+            if (isMine && t.matter_id) {
+              assignedMatterIds.add(String(t.matter_id));
+            }
+          }
+        }
+      } catch {
+        // Ignore task lookup failures
+      }
+
+      const visible = mapped.filter((m) =>
+        m.responsibleAdvocateId === caller.id ||
+        m.createdByAdvocateId === caller.id ||
+        serverNamesMatch(m.responsibleAdvocateName, caller.name) ||
+        serverNamesMatch(m.createdByName, caller.name) ||
+        assignedMatterIds.has(m.id)
+      );
+
+      return res.json({ success: true, matters: visible });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to load matters.' });
+    }
+  });
+
+  app.post('/api/chambers/matters/upsert', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!caller) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({ success: false, configured: false, error: 'Server database is not configured.' });
+      }
+
+      const { payload } = req.body || {};
+      if (!payload || typeof payload !== 'object' || !payload.id) {
+        return res.status(400).json({ success: false, error: 'Valid matter payload with id is required.' });
+      }
+
+      // Check existing ownership for non-managers
+      if (!canServerViewAllMatters(caller)) {
+        const { data: existing } = await supabase
+          .from('matters')
+          .select('id, responsible_advocate_id, responsible_advocate_name, created_by_advocate_id, created_by_name')
+          .eq('id', String(payload.id))
+          .maybeSingle();
+
+        if (existing) {
+          const isOwner =
+            existing.responsible_advocate_id === caller.id ||
+            existing.created_by_advocate_id === caller.id ||
+            serverNamesMatch(existing.responsible_advocate_name, caller.name) ||
+            serverNamesMatch(existing.created_by_name, caller.name);
+          if (!isOwner) {
+            return res.status(403).json({ success: false, error: 'Not authorized to update this matter.' });
+          }
+        } else if (!canServerDeleteMatters(caller)) {
+          return res.status(403).json({ success: false, error: 'Only Managing Advocate or System Admin can create new matters.' });
+        }
+      }
+
+      const ALLOWED_MATTER_KEYS = new Set([
+        'id',
+        'reference_number',
+        'title',
+        'client_name',
+        'client_id',
+        'practice_area',
+        'court_registry',
+        'court_case_number',
+        'cts_filing_id',
+        'responsible_advocate_id',
+        'responsible_advocate_name',
+        'status',
+        'next_deadline_date',
+        'next_deadline_description',
+        'next_court_date',
+        'court_date_purpose',
+        'estimated_fee_kes',
+        'fee_to_be_discussed_later',
+        'fee_notes',
+        'billed_kes',
+        'paid_kes',
+        'created_date',
+        'lodged_date',
+        'description',
+        'priority',
+        'documents_count',
+        'opposing_party',
+        'conflict_check_status',
+        'conflict_certificate_ref',
+        'tags',
+        'archived_at',
+        'archived_by',
+        'archive_reason',
+        'created_by_advocate_id',
+        'created_by_name',
+      ]);
+
+      const sanitizedPayload: Record<string, any> = {
+        id: String(payload.id).trim(),
+        updated_at: new Date().toISOString(),
+      };
+      if (!sanitizedPayload.id) {
+        return res.status(400).json({ success: false, error: 'Matter id must be non-empty.' });
+      }
+      for (const [key, val] of Object.entries(payload)) {
+        if (key !== 'id' && ALLOWED_MATTER_KEYS.has(key)) {
+          sanitizedPayload[key] = val;
+        }
+      }
+
+      const { error } = await supabase.from('matters').upsert(sanitizedPayload, { onConflict: 'id' });
+      if (error) {
+        return res.status(400).json({ success: false, error: error.message });
+      }
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to save matter.' });
+    }
+  });
+
+  app.delete('/api/chambers/matters/:id', async (req: Request, res: Response) => {
+    try {
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!caller) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (!canServerDeleteMatters(caller)) {
+        return res.status(403).json({ success: false, error: 'Only Managing Advocate or System Admin can delete matters.' });
+      }
+
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({ success: false, configured: false, error: 'Server database is not configured.' });
+      }
+
+      const matterId = String(req.params.id || '').trim();
+      if (!matterId) {
+        return res.status(400).json({ success: false, error: 'Matter ID is required.' });
+      }
+
+      const { error } = await supabase.from('matters').delete().eq('id', matterId);
+      if (error) {
+        return res.status(400).json({ success: false, error: error.message });
+      }
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to delete matter.' });
+    }
+  });
 }

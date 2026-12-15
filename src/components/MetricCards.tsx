@@ -41,7 +41,7 @@ export const MetricCards: React.FC<MetricCardsProps> = ({
   const userMatters = effectiveCanViewAll
     ? matters.filter((m) => m.status !== 'Archived')
     : matters.filter(
-        (m) => m.status !== 'Archived' && isMatterVisibleToUser(m, currentAdvocate)
+        (m) => m.status !== 'Archived' && isMatterVisibleToUser(m, currentAdvocate, tasks)
       );
 
   // Scoped tasks based on role (Managing Advocate & System Admin see ALL tasks)

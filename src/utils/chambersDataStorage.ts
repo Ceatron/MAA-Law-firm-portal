@@ -30,6 +30,8 @@ import {
   Advocate,
 } from '../types';
 import ChambersCloudService from '../services/chambersCloudService';
+import { getStoredAuthSession } from './authStorage';
+import { isSupabaseConfigured } from './supabaseClient';
 import {
   loadChambersSettings,
   saveChambersSettingsCache,
@@ -81,19 +83,45 @@ function safeSet<T>(key: string, data: T): void {
 // 1. MATTERS
 // ============================================================================
 export const loadSavedMatters = (): LegalMatter[] => {
+  const isValidMatter = (m: any): boolean =>
+    Boolean(
+      m &&
+      typeof m === 'object' &&
+      m.referenceNumber !== 'MAA/CIV/2026/735' &&
+      !String(m.referenceNumber || '').includes('735') &&
+      m.id !== 'mat-dummy-735'
+    );
+
   const loaded = safeGet<LegalMatter[]>(STORAGE_KEYS.MATTERS, []);
-  const filtered = (loaded || []).filter(
-    (m) => m && m.referenceNumber !== 'MAA/CIV/2026/735' && !m.referenceNumber?.includes('735')
-  );
-  if (filtered.length !== loaded.length) {
+  const filtered = (Array.isArray(loaded) ? loaded : []).filter(isValidMatter);
+  if (filtered.length !== (Array.isArray(loaded) ? loaded.length : 0)) {
     safeSet(STORAGE_KEYS.MATTERS, filtered);
   }
+  if (filtered.length > 0) {
+    return filtered;
+  }
+
+  // Recover existing matters if stored under legacy/alternate storage keys
+  const fallbackKeys = ['muthoni_ahago_matters_v3', 'muthoni_ahago_matters_v2', 'matters'];
+  for (const key of fallbackKeys) {
+    const legacy = safeGet<LegalMatter[]>(key, []);
+    if (Array.isArray(legacy) && legacy.length > 0) {
+      const recovered = legacy.filter(isValidMatter);
+      if (recovered.length > 0) {
+        safeSet(STORAGE_KEYS.MATTERS, recovered);
+        return recovered;
+      }
+    }
+  }
+
   return filtered;
 };
 
-export const saveStoredMattersCache = (matters: LegalMatter[]): void => {
+export const saveStoredMattersCache = (matters: LegalMatter[], silent = false): void => {
   safeSet(STORAGE_KEYS.MATTERS, matters);
-  window.dispatchEvent(new CustomEvent('chambers-matters-updated', { detail: matters }));
+  if (!silent) {
+    window.dispatchEvent(new CustomEvent('chambers-matters-updated', { detail: matters }));
+  }
 };
 
 export const saveStoredMatters = async (matters: LegalMatter[]): Promise<void> => {
@@ -107,11 +135,13 @@ export const saveStoredMatters = async (matters: LegalMatter[]): Promise<void> =
 };
 
 export const persistSingleMatter = async (matter: LegalMatter): Promise<void> => {
-  // 1. Immediately persist to cloud
-  const result = await ChambersCloudService.upsertMatter(matter);
-  if (!result.success) {
-    console.error('[Storage] Cloud matter upsert failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected matter record.');
+  // 1. Attempt cloud persistence when configured
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.upsertMatter(matter);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud matter upsert failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected matter record.');
+    }
   }
   // 2. Update local cache & notify UI
   const current = loadSavedMatters();
@@ -121,11 +151,13 @@ export const persistSingleMatter = async (matter: LegalMatter): Promise<void> =>
 };
 
 export const deleteStoredMatter = async (matterId: string): Promise<void> => {
-  // 1. Immediately delete from cloud
-  const result = await ChambersCloudService.deleteMatter(matterId);
-  if (!result.success) {
-    console.error('[Storage] Cloud matter delete failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected matter deletion.');
+  // 1. Attempt cloud delete when configured
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.deleteMatter(matterId);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud matter delete failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected matter deletion.');
+    }
   }
   // 2. Update local cache & notify UI
   const current = loadSavedMatters().filter((m) => m.id !== matterId);
@@ -139,9 +171,11 @@ export const loadSavedClients = (): Client[] => {
   return safeGet<Client[]>(STORAGE_KEYS.CLIENTS, []);
 };
 
-export const saveStoredClientsCache = (clients: Client[]): void => {
+export const saveStoredClientsCache = (clients: Client[], silent = false): void => {
   safeSet(STORAGE_KEYS.CLIENTS, clients);
-  window.dispatchEvent(new CustomEvent('chambers-clients-updated', { detail: clients }));
+  if (!silent) {
+    window.dispatchEvent(new CustomEvent('chambers-clients-updated', { detail: clients }));
+  }
 };
 
 export const saveStoredClients = async (clients: Client[]): Promise<void> => {
@@ -154,10 +188,12 @@ export const saveStoredClients = async (clients: Client[]): Promise<void> => {
 };
 
 export const persistSingleClient = async (client: Client): Promise<void> => {
-  const result = await ChambersCloudService.upsertClient(client);
-  if (!result.success) {
-    console.error('[Storage] Cloud client upsert failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected client record.');
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.upsertClient(client);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud client upsert failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected client record.');
+    }
   }
   const current = loadSavedClients();
   const idx = current.findIndex((c) => c.id === client.id);
@@ -166,10 +202,12 @@ export const persistSingleClient = async (client: Client): Promise<void> => {
 };
 
 export const deleteStoredClient = async (clientId: string): Promise<void> => {
-  const result = await ChambersCloudService.deleteClient(clientId);
-  if (!result.success) {
-    console.error('[Storage] Cloud client delete failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected client deletion.');
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.deleteClient(clientId);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud client delete failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected client deletion.');
+    }
   }
   const current = loadSavedClients().filter((c) => c.id !== clientId);
   saveStoredClientsCache(current);
@@ -198,9 +236,11 @@ export const loadSavedTasks = (): TaskItem[] => {
   return filtered;
 };
 
-export const saveStoredTasksCache = (tasks: TaskItem[]): void => {
+export const saveStoredTasksCache = (tasks: TaskItem[], silent = false): void => {
   safeSet(STORAGE_KEYS.TASKS, tasks);
-  window.dispatchEvent(new CustomEvent('chambers-tasks-updated', { detail: tasks }));
+  if (!silent) {
+    window.dispatchEvent(new CustomEvent('chambers-tasks-updated', { detail: tasks }));
+  }
 };
 
 export const saveStoredTasks = async (tasks: TaskItem[]): Promise<void> => {
@@ -213,10 +253,12 @@ export const saveStoredTasks = async (tasks: TaskItem[]): Promise<void> => {
 };
 
 export const persistSingleTask = async (task: TaskItem): Promise<void> => {
-  const result = await ChambersCloudService.upsertTask(task);
-  if (!result.success) {
-    console.error('[Storage] Cloud task upsert failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected task record.');
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.upsertTask(task);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud task upsert failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected task record.');
+    }
   }
   const current = loadSavedTasks();
   const idx = current.findIndex((t) => t.id === task.id);
@@ -225,10 +267,12 @@ export const persistSingleTask = async (task: TaskItem): Promise<void> => {
 };
 
 export const deleteStoredTask = async (taskId: string): Promise<void> => {
-  const result = await ChambersCloudService.deleteTask(taskId);
-  if (!result.success) {
-    console.error('[Storage] Cloud task delete failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected task deletion.');
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.deleteTask(taskId);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud task delete failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected task deletion.');
+    }
   }
   const current = loadSavedTasks().filter((t) => t.id !== taskId);
   saveStoredTasksCache(current);
@@ -241,9 +285,11 @@ export const loadSavedDeadlines = (): DeadlineItem[] => {
   return safeGet<DeadlineItem[]>(STORAGE_KEYS.DEADLINES, []);
 };
 
-export const saveStoredDeadlinesCache = (deadlines: DeadlineItem[]): void => {
+export const saveStoredDeadlinesCache = (deadlines: DeadlineItem[], silent = false): void => {
   safeSet(STORAGE_KEYS.DEADLINES, deadlines);
-  window.dispatchEvent(new CustomEvent('chambers-deadlines-updated', { detail: deadlines }));
+  if (!silent) {
+    window.dispatchEvent(new CustomEvent('chambers-deadlines-updated', { detail: deadlines }));
+  }
 };
 
 export const saveStoredDeadlines = async (deadlines: DeadlineItem[]): Promise<void> => {
@@ -256,10 +302,12 @@ export const saveStoredDeadlines = async (deadlines: DeadlineItem[]): Promise<vo
 };
 
 export const persistSingleDeadline = async (deadline: DeadlineItem): Promise<void> => {
-  const result = await ChambersCloudService.upsertDeadline(deadline);
-  if (!result.success) {
-    console.error('[Storage] Cloud deadline upsert failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected deadline record.');
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.upsertDeadline(deadline);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud deadline upsert failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected deadline record.');
+    }
   }
   const current = loadSavedDeadlines();
   const idx = current.findIndex((d) => d.id === deadline.id);
@@ -268,10 +316,12 @@ export const persistSingleDeadline = async (deadline: DeadlineItem): Promise<voi
 };
 
 export const deleteStoredDeadline = async (deadlineId: string): Promise<void> => {
-  const result = await ChambersCloudService.deleteDeadline(deadlineId);
-  if (!result.success) {
-    console.error('[Storage] Cloud deadline delete failed:', result.error);
-    throw new Error(result.error?.message || 'Database rejected deadline deletion.');
+  if (isSupabaseConfigured()) {
+    const result = await ChambersCloudService.deleteDeadline(deadlineId);
+    if (!result.success && !result.error?.message?.includes('not configured')) {
+      console.error('[Storage] Cloud deadline delete failed:', result.error);
+      throw new Error(result.error?.message || 'Database rejected deadline deletion.');
+    }
   }
   const current = loadSavedDeadlines().filter((d) => d.id !== deadlineId);
   saveStoredDeadlinesCache(current);
@@ -296,9 +346,11 @@ export const loadSavedActivities = (): ActivityLog[] => {
   return filtered;
 };
 
-export const saveStoredActivitiesCache = (activities: ActivityLog[]): void => {
+export const saveStoredActivitiesCache = (activities: ActivityLog[], silent = false): void => {
   safeSet(STORAGE_KEYS.ACTIVITIES, activities);
-  window.dispatchEvent(new CustomEvent('chambers-activities-updated', { detail: activities }));
+  if (!silent) {
+    window.dispatchEvent(new CustomEvent('chambers-activities-updated', { detail: activities }));
+  }
 };
 
 export const saveStoredActivities = async (activities: ActivityLog[]): Promise<void> => {
@@ -325,9 +377,11 @@ export const loadSavedNotifications = (): NotificationItem[] => {
   return safeGet<NotificationItem[]>(STORAGE_KEYS.NOTIFICATIONS, []);
 };
 
-export const saveStoredNotificationsCache = (notifications: NotificationItem[]): void => {
+export const saveStoredNotificationsCache = (notifications: NotificationItem[], silent = false): void => {
   safeSet(STORAGE_KEYS.NOTIFICATIONS, notifications);
-  window.dispatchEvent(new CustomEvent('chambers-notifications-updated', { detail: notifications }));
+  if (!silent) {
+    window.dispatchEvent(new CustomEvent('chambers-notifications-updated', { detail: notifications }));
+  }
 };
 
 export const saveStoredNotifications = async (notifications: NotificationItem[]): Promise<void> => {
@@ -956,12 +1010,15 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
  * Synchronizes and hydrates local cache from the central server database.
  * Merges records to guarantee that all fee notes, payments, matters, and clients are visible.
  */
-export async function hydrateFromCentralDatabase(): Promise<void> {
+export async function hydrateFromCentralDatabase(user?: Advocate): Promise<void> {
+  const activeUser = user || getStoredAuthSession()?.advocate;
+  if (!activeUser) return;
+
   try {
     const [cloudFeeNotes, cloudPayments, cloudMatters, cloudClients] = await Promise.all([
       ChambersCloudService.fetchFeeNotes().catch(() => null),
       ChambersCloudService.fetchPayments().catch(() => null),
-      ChambersCloudService.fetchMatters({ role: 'Managing Partner', name: 'Managing Partner' } as any).catch(() => null),
+      ChambersCloudService.fetchMatters(activeUser).catch(() => null),
       ChambersCloudService.fetchClients().catch(() => null),
     ]);
 
@@ -1005,10 +1062,6 @@ export async function hydrateFromCentralDatabase(): Promise<void> {
 }
 
 export function initChambersDatabaseSync(): () => void {
-  // Initial background hydration from central DB
-  hydrateFromCentralDatabase().catch((err) =>
-    console.warn('[Storage] Initial DB sync warning:', err)
-  );
-
+  // Synchronization is driven by authenticated user context via syncAllChambersDataFromCloud
   return () => {};
 }
