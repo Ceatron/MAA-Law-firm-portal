@@ -18,10 +18,19 @@ import { registerStaffAuthRoutes } from "./server/staffAuth.ts";
 
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   const PORT = Number(process.env.PORT) || 3000;
   const httpServer = http.createServer(app);
 
   app.use(express.json({ limit: "10mb" }));
+
+  app.get("/api/health", (_req, res) => {
+    return res.json({
+      ok: true,
+      service: "chambers-api",
+      supabaseConfigured: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY),
+    });
+  });
 
   // Staff Roster & Authentication Routes
   registerStaffAuthRoutes(app);
@@ -538,6 +547,11 @@ Always format output clearly using Markdown:
       console.error("[Payments Void API Error]:", err);
       return res.status(500).json({ success: false, error: err.message || "Failed to void payment on server." });
     }
+  });
+
+  // Ensure unmatched /api/* routes return JSON 404 rather than falling through to SPA HTML
+  app.use("/api", (_req, res) => {
+    return res.status(404).json({ success: false, error: "API route not found." });
   });
 
   // Vite middleware for development

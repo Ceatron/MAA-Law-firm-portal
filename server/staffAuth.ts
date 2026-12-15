@@ -366,7 +366,7 @@ function setSessionCookie(res: Response, req: Request, token: string): void {
     'HttpOnly',
     'Max-Age=86400',
     isHttps ? 'SameSite=None' : 'SameSite=Lax',
-    ...(isHttps ? ['Secure'] : []),
+    ...(isHttps ? ['Secure', 'Partitioned'] : []),
   ];
   res.setHeader('Set-Cookie', attrs.join('; '));
 }
@@ -381,9 +381,27 @@ function clearSessionCookie(res: Response, req: Request): void {
     'HttpOnly',
     'Max-Age=0',
     isHttps ? 'SameSite=None' : 'SameSite=Lax',
-    ...(isHttps ? ['Secure'] : []),
+    ...(isHttps ? ['Secure', 'Partitioned'] : []),
   ];
   res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function isSameOriginAllowed(req: Request): boolean {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) return true;
+  const originHeader = req.headers.origin;
+  if (!originHeader || typeof originHeader !== 'string') return true;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!expectedHost) return true;
+  try {
+    const parsedOriginHost = new URL(originHeader).host.toLowerCase();
+    return parsedOriginHost === expectedHost;
+  } catch {
+    return false;
+  }
 }
 
 async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecord | null> {
@@ -499,6 +517,74 @@ async function syncStaffToSupabase(record: ServerStaffRecord): Promise<void> {
   }
 }
 
+async function syncSupabaseAuthAccount(email: string, plainPassword: string): Promise<boolean> {
+  const supabase = getServerSupabase();
+  if (!supabase || !email || !plainPassword || plainPassword.trim().length < 6) {
+    return false;
+  }
+  const cleanEmail = normalizeEmail(email);
+  try {
+    const { data: created, error: createErr } = await supabase.auth.admin.createUser({
+      email: cleanEmail,
+      password: plainPassword,
+      email_confirm: true,
+    });
+    if (!createErr && created?.user) {
+      return true;
+    }
+    // User already exists in Supabase Auth: locate and sync password so client JWT sign-in succeeds cleanly
+    const { data: listData, error: listErr } = await supabase.auth.admin.listUsers({
+      page: 1,
+      perPage: 200,
+    });
+    const users = ((listData as any)?.users || []) as Array<{ id: string; email?: string }>;
+    if (listErr || users.length === 0) return false;
+    const existing = users.find((u) => normalizeEmail(u.email) === cleanEmail);
+    if (!existing) return false;
+    const { error: updateErr } = await supabase.auth.admin.updateUserById(existing.id, {
+      password: plainPassword,
+      email_confirm: true,
+    });
+    return !updateErr;
+  } catch {
+    return false;
+  }
+}
+
+async function recordServerLoginAudit(params: {
+  req: Request;
+  identifier: string;
+  staff?: ServerStaffRecord | null;
+  status: 'SUCCESS' | 'FAILED';
+  failureReason?: string;
+  loginMethod?: string;
+}): Promise<void> {
+  const supabase = getServerSupabase();
+  if (!supabase) return;
+  try {
+    const forwarded = String(params.req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const ipAddress = forwarded || params.req.ip || '102.219.208.45';
+    const ua = String(params.req.headers['user-agent'] || 'Web Client').slice(0, 180);
+    await supabase.from('login_audit_logs').insert({
+      id: `log-auth-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      identifier: params.identifier.trim(),
+      user_name: params.staff ? params.staff.name : 'Unregistered Account',
+      user_email: params.staff ? normalizeEmail(params.staff.email) : params.identifier.trim(),
+      user_role: params.staff?.role || params.staff?.title || null,
+      status: params.status,
+      failure_reason: params.failureReason || null,
+      ip_address: ipAddress,
+      location: 'Nairobi, Kenya',
+      device_info: ua,
+      login_method: params.loginMethod || 'Password Credentials',
+      updated_at: new Date().toISOString(),
+    });
+  } catch {
+    // Non-blocking audit insert
+  }
+}
+
 export function registerStaffAuthRoutes(app: Express): void {
   // Public directory profile metadata only (strictly stripped of password hashes & OTPs)
   app.get('/api/staff/roster', async (_req: Request, res: Response) => {
@@ -570,6 +656,13 @@ export function registerStaffAuthRoutes(app: Express): void {
       const matched = findServerStaffByIdentifier(roster, identifier);
 
       if (!matched) {
+        void recordServerLoginAudit({
+          req,
+          identifier,
+          staff: null,
+          status: 'FAILED',
+          failureReason: 'No matching staff account found',
+        });
         return res.status(401).json({
           success: false,
           code: 'STAFF_NOT_FOUND',
@@ -578,6 +671,13 @@ export function registerStaffAuthRoutes(app: Express): void {
       }
 
       if (matched.status === 'Suspended' || matched.status === 'Inactive') {
+        void recordServerLoginAudit({
+          req,
+          identifier,
+          staff: matched,
+          status: 'FAILED',
+          failureReason: `Account status is ${matched.status}`,
+        });
         return res.status(403).json({
           success: false,
           code: 'ACCOUNT_DISABLED',
@@ -599,6 +699,13 @@ export function registerStaffAuthRoutes(app: Express): void {
       }
 
       if (!passwordMatches && !otpMatches) {
+        void recordServerLoginAudit({
+          req,
+          identifier,
+          staff: matched,
+          status: 'FAILED',
+          failureReason: 'Incorrect password',
+        });
         return res.status(401).json({
           success: false,
           code: 'INVALID_PASSWORD',
@@ -608,9 +715,22 @@ export function registerStaffAuthRoutes(app: Express): void {
 
       const token = signSessionToken(matched);
       setSessionCookie(res, req, token);
+      const supabaseConfigured = Boolean(getServerSupabase());
+      const supabaseAuthSynced = supabaseConfigured
+        ? await syncSupabaseAuthAccount(matched.email, candidate)
+        : false;
+      void recordServerLoginAudit({
+        req,
+        identifier,
+        staff: matched,
+        status: 'SUCCESS',
+      });
+
       return res.json({
         success: true,
         token,
+        supabaseConfigured,
+        supabaseAuthSynced,
         advocate: sanitizeStaffProfile(matched),
       });
     } catch (err: any) {
@@ -619,6 +739,9 @@ export function registerStaffAuthRoutes(app: Express): void {
   });
 
   app.post('/api/auth/logout', (req: Request, res: Response) => {
+    if (!isSameOriginAllowed(req)) {
+      return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+    }
     clearSessionCookie(res, req);
     return res.json({ success: true });
   });
@@ -626,6 +749,9 @@ export function registerStaffAuthRoutes(app: Express): void {
   // Admin / Managing Advocate creates or updates a staff member
   app.post('/api/staff/upsert', async (req: Request, res: Response) => {
     try {
+      if (!isSameOriginAllowed(req)) {
+        return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+      }
       const caller = await resolveAuthenticatedStaff(req);
       if (!canManageStaff(caller)) {
         return res.status(403).json({ success: false, error: 'Admin authorization required to manage staff.' });
@@ -681,6 +807,9 @@ export function registerStaffAuthRoutes(app: Express): void {
 
       saveServerStaffStore(roster);
       await syncStaffToSupabase(updatedRecord);
+      if (typeof password === 'string' && password.trim().length >= 6) {
+        await syncSupabaseAuthAccount(updatedRecord.email, password.trim());
+      }
 
       return res.json({ success: true, staff: sanitizeStaffProfile(updatedRecord) });
     } catch (err: any) {
@@ -691,6 +820,9 @@ export function registerStaffAuthRoutes(app: Express): void {
   // Admin / Managing Advocate deletes a staff member
   app.delete('/api/staff/:id', async (req: Request, res: Response) => {
     try {
+      if (!isSameOriginAllowed(req)) {
+        return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+      }
       const caller = await resolveAuthenticatedStaff(req);
       if (!canManageStaff(caller)) {
         return res.status(403).json({ success: false, error: 'Admin authorization required.' });
@@ -723,6 +855,9 @@ export function registerStaffAuthRoutes(app: Express): void {
   // Authenticated user changes their own password
   app.post('/api/auth/change-password', async (req: Request, res: Response) => {
     try {
+      if (!isSameOriginAllowed(req)) {
+        return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+      }
       const caller = await resolveAuthenticatedStaff(req);
       if (!caller) {
         return res.status(401).json({ success: false, error: 'Authentication required.' });
@@ -742,6 +877,7 @@ export function registerStaffAuthRoutes(app: Express): void {
       target.passwordHash = hashSecret(newPassword.trim());
       target.activeOtp = undefined;
       saveServerStaffStore(roster);
+      await syncSupabaseAuthAccount(target.email, newPassword.trim());
 
       return res.json({ success: true });
     } catch (err: any) {
@@ -913,6 +1049,9 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   app.post('/api/chambers/matters/upsert', async (req: Request, res: Response) => {
     try {
+      if (!isSameOriginAllowed(req)) {
+        return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+      }
       const caller = await resolveAuthenticatedStaff(req);
       if (!caller) {
         return res.status(401).json({ success: false, error: 'Authentication required.' });
@@ -1014,6 +1153,9 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   app.delete('/api/chambers/matters/:id', async (req: Request, res: Response) => {
     try {
+      if (!isSameOriginAllowed(req)) {
+        return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+      }
       const caller = await resolveAuthenticatedStaff(req);
       if (!caller) {
         return res.status(401).json({ success: false, error: 'Authentication required.' });

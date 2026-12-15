@@ -92,7 +92,11 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
     try {
       // Check session
       const { data: { session } } = await supabase.auth.getSession();
-      setAuthEmail(session?.user?.email || currentAdvocate?.email || 'Authenticated Staff');
+      setAuthEmail(
+        session?.user?.email
+          ? `Supabase JWT: ${session.user.email}`
+          : 'No active Supabase Auth JWT (anon mode)'
+      );
 
       // Test each table
       const results: TableHealth[] = [];
@@ -308,6 +312,15 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
             </p>
           </div>
         </div>
+
+        {authEmail?.startsWith('No active Supabase Auth JWT') && (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <p className="font-semibold">Supabase Auth session is missing for this browser</p>
+            <p className="mt-0.5 text-[11px] text-amber-800">
+              You are signed in via the staff directory without a Supabase Auth JWT, so Supabase row-level security blocks protected tables unless the Node server API is running with server credentials. Sign out and sign back in with a Supabase Auth password, or ensure the Node server (`dist/server.cjs`) is serving `/api/*`.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Tables Status Grid */}

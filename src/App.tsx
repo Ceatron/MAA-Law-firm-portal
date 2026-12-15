@@ -458,11 +458,12 @@ export default function App() {
 
   // Active Supabase Realtime Subscriptions via ChambersCloudService
   useEffect(() => {
+    if (!isAuthenticated) return;
     const unsubscribe = ChambersCloudService.subscribeToRealtimeChanges();
     return () => {
       unsubscribe();
     };
-  }, []);
+  }, [isAuthenticated]);
 
   // Central Chambers Database Live Synchronization
   useEffect(() => {

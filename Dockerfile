@@ -34,6 +34,9 @@ RUN npm ci --omit=dev
 # Copy compiled frontend assets & backend bundle from builder
 COPY --from=builder /app/dist ./dist
 
+# Ensure writable data directory for non-root node user
+RUN mkdir -p /app/data && chown -R node:node /app
+
 # Use non-root node user for container security
 USER node
 

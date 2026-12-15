@@ -82,9 +82,7 @@ export const recordLoginAttempt = (params: RecordLoginParams): LoginAuditEntry =
   // Prepend to top of logs (limit to last 500 records)
   const updated = [newEntry, ...currentLogs].slice(0, 500);
   saveLoginAuditLogs(updated);
-  ChambersCloudService.recordLoginAuditLog(newEntry).catch((err) =>
-    console.warn('[AuthAudit] Supabase record error:', err)
-  );
+  ChambersCloudService.recordLoginAuditLog(newEntry).catch(() => {});
   return newEntry;
 };
 
