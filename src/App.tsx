@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { OverviewDashboard } from './components/OverviewDashboard';
@@ -79,19 +79,42 @@ import {
   syncAllChambersDataFromCloud,
 } from './utils/chambersDataStorage';
 import { isMatterVisibleToUser, isTaskVisibleToUser, canUserViewAll, canUserAssignAndAddMatters } from './utils/visibilityRules';
-import { getSupabaseClient, isSupabaseConfigured } from './utils/supabaseClient';
+import {
+  getSupabaseClient,
+  isSupabaseConfigured,
+  hasRecoveryParamsInUrl,
+  wasInitialPasswordRecoveryDetected,
+  getEarlyPasswordRecoverySession,
+  clearPasswordRecoveryUrlState,
+} from './utils/supabaseClient';
 import { ChambersCloudService } from './services/chambersCloudService';
 import SupabaseMigrationService from './services/SupabaseMigrationService';
 
 export default function App() {
-  // Authentication State: Read from persistent session if previously signed in
+  // Password recovery mode must be initialized synchronously before any auto-auth or dashboard mount
+  const [isRecoveryMode, setIsRecoveryMode] = useState<boolean>(() =>
+    wasInitialPasswordRecoveryDetected() || hasRecoveryParamsInUrl()
+  );
+  const isRecoveryModeRef = useRef<boolean>(isRecoveryMode);
+
+  // Authentication State: Read from persistent session if previously signed in (never during recovery)
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
+    if (wasInitialPasswordRecoveryDetected() || hasRecoveryParamsInUrl()) {
+      return false;
+    }
     const session = getStoredAuthSession();
     return Boolean(session?.isAuthenticated);
   });
-  const [pendingRecovery, setPendingRecovery] = useState<{ email: string; accessToken: string } | null>(null);
+  const [pendingRecovery, setPendingRecovery] = useState<{ email: string; accessToken: string } | null>(() => {
+    const early = getEarlyPasswordRecoverySession();
+    return early ? { ...early } : null;
+  });
   const justLoggedInAtRef = useRef<number>(0);
   const explicitLogoutInProgressRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isRecoveryModeRef.current = isRecoveryMode;
+  }, [isRecoveryMode]);
 
   const [activeTab, setActiveTab] = useState<string>('Overview');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
@@ -191,25 +214,41 @@ export default function App() {
 
   // Supabase Auth session listener and auto-refresh
   useEffect(() => {
-    const supabase = getSupabaseClient();
-    if (!supabase) return;
-
     let mounted = true;
 
-    const isRecoveryHash = () =>
-      typeof window !== 'undefined' &&
-      (window.location.hash.includes('type=recovery') || window.location.search.includes('type=recovery'));
+    const isRecoveryActive = () =>
+      isRecoveryModeRef.current || wasInitialPasswordRecoveryDetected() || hasRecoveryParamsInUrl();
+
+    const enterRecoveryMode = (email?: string | null, accessToken?: string | null) => {
+      isRecoveryModeRef.current = true;
+      clearInMemoryAuthToken();
+      clearAuthSession();
+      if (!mounted) return;
+      setIsRecoveryMode(true);
+      setIsAuthenticated(false);
+      if (email || accessToken) {
+        setPendingRecovery((prev) => ({
+          email: email || prev?.email || '',
+          accessToken: accessToken || prev?.accessToken || '',
+        }));
+      }
+    };
+
+    if (isRecoveryActive()) {
+      const early = getEarlyPasswordRecoverySession();
+      enterRecoveryMode(early?.email, early?.accessToken);
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
 
     const completeSupabaseAutoAuth = async (email: string, accessToken?: string | null, fromSignInEvent = false) => {
       if (!mounted) return;
       if (fromSignInEvent && (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__) {
         return;
       }
-      if (isRecoveryHash()) {
-        if (accessToken) {
-          setPendingRecovery({ email, accessToken });
-          setIsAuthenticated(false);
-        }
+      if (isRecoveryActive()) {
+        enterRecoveryMode(email, accessToken);
         return;
       }
 
@@ -219,6 +258,10 @@ export default function App() {
       }
       if (!mounted) return;
       if (fromSignInEvent && (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__) {
+        return;
+      }
+      if (isRecoveryActive()) {
+        enterRecoveryMode(email, accessToken);
         return;
       }
 
@@ -246,12 +289,12 @@ export default function App() {
     };
 
     supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!mounted) return;
+      if (isRecoveryActive()) {
+        enterRecoveryMode(session?.user?.email, session?.access_token);
+        return;
+      }
       if (session?.user?.email) {
-        if (isRecoveryHash() && session.access_token) {
-          setPendingRecovery({ email: session.user.email, accessToken: session.access_token });
-          setIsAuthenticated(false);
-          return;
-        }
         void completeSupabaseAutoAuth(session.user.email, session.access_token, false);
       }
     });
@@ -259,12 +302,23 @@ export default function App() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (event === 'PASSWORD_RECOVERY' && session?.user?.email && session?.access_token) {
-        clearInMemoryAuthToken();
-        setPendingRecovery({ email: session.user.email, accessToken: session.access_token });
-        setIsAuthenticated(false);
+      if (!mounted) return;
+
+      if (event === 'PASSWORD_RECOVERY') {
+        enterRecoveryMode(session?.user?.email, session?.access_token);
         return;
       }
+
+      if (isRecoveryActive()) {
+        if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+          enterRecoveryMode(session?.user?.email, session?.access_token);
+        } else if (event === 'SIGNED_OUT') {
+          clearInMemoryAuthToken();
+          setIsAuthenticated(false);
+        }
+        return;
+      }
+
       if (event === 'SIGNED_IN' && session?.user?.email) {
         await completeSupabaseAutoAuth(session.user.email, session.access_token, true);
       } else if (event === 'SIGNED_OUT') {
@@ -295,9 +349,10 @@ export default function App() {
 
   // Sync remote staff roster & live server session on mount/auth change so roles/emails/permissions stay current
   useEffect(() => {
+    if (isRecoveryMode) return;
     let active = true;
     const refreshCurrentAdvocateFromRoster = (roster: Advocate[], serverAdvocate?: Advocate | null) => {
-      if (!active) return;
+      if (!active || isRecoveryModeRef.current) return;
       setCurrentAdvocate((prev) => {
         const targetEmail = (serverAdvocate?.email || prev?.email || '').trim().toLowerCase();
         const found =
@@ -330,7 +385,8 @@ export default function App() {
       let serverAdvocate: Advocate | null = null;
       try {
         const sessionData = await ChambersCloudService.establishServerSession();
-        if (active && sessionData?.authenticated) {
+        if (!active || isRecoveryModeRef.current) return;
+        if (sessionData?.authenticated) {
           if (typeof sessionData.token === 'string' && sessionData.token.trim()) {
             setInMemoryAuthToken(sessionData.token);
             ChambersCloudService.resetServerApiCooldown();
@@ -386,7 +442,40 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, isRecoveryMode]);
+
+  const handleRecoveryCleared = useCallback((options?: { skipSignOut?: boolean }) => {
+    const wasRecovery =
+      isRecoveryModeRef.current ||
+      wasInitialPasswordRecoveryDetected() ||
+      hasRecoveryParamsInUrl();
+    clearPasswordRecoveryUrlState();
+    isRecoveryModeRef.current = false;
+    setIsRecoveryMode(false);
+    setPendingRecovery(null);
+
+    if (wasRecovery) {
+      clearInMemoryAuthToken();
+      clearAuthSession();
+      setIsAuthenticated(false);
+      if (!options?.skipSignOut) {
+        (window as any).__CHAMBERS_AUTH_SWITCHING__ = true;
+        const supabase = getSupabaseClient();
+        Promise.allSettled([
+          supabase ? supabase.auth.signOut({ scope: 'local' }) : Promise.resolve(),
+          fetch('/api/auth/logout', {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+          }).catch(() => {}),
+        ]).finally(() => {
+          setTimeout(() => {
+            (window as any).__CHAMBERS_AUTH_SWITCHING__ = false;
+          }, 800);
+        });
+      }
+    }
+  }, []);
 
   // Auth Handlers
   const handleLogin = (advocate: Advocate) => {
@@ -395,6 +484,9 @@ export default function App() {
       toast.error('Login did not establish an active server session token. Please sign in again.');
       return;
     }
+    clearPasswordRecoveryUrlState();
+    isRecoveryModeRef.current = false;
+    setIsRecoveryMode(false);
     setPendingRecovery(null);
     justLoggedInAtRef.current = Date.now();
     ChambersCloudService.resetServerApiCooldown();
@@ -643,7 +735,7 @@ export default function App() {
 
   // Central Chambers Direct Cloud Data Initialization with Role-Scoping
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || isRecoveryMode) return;
     let isCancelled = false;
 
     const loadCloudData = async () => {
@@ -812,16 +904,16 @@ export default function App() {
     return () => {
       isCancelled = true;
     };
-  }, [isAuthenticated, currentAdvocate.id, currentAdvocate.role, JSON.stringify(currentAdvocate.permissions || {})]);
+  }, [isAuthenticated, isRecoveryMode, currentAdvocate.id, currentAdvocate.role, JSON.stringify(currentAdvocate.permissions || {})]);
 
   // Active Supabase Realtime Subscriptions via ChambersCloudService
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || isRecoveryMode) return;
     const unsubscribe = ChambersCloudService.subscribeToRealtimeChanges();
     return () => {
       unsubscribe();
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, isRecoveryMode]);
 
   // Central Chambers Database Live Synchronization
   useEffect(() => {
@@ -1303,14 +1395,15 @@ export default function App() {
     </div>
   );
 
-  if (!isAuthenticated) {
+  if (isRecoveryMode || !isAuthenticated) {
     return (
       <>
         <LandingPage
           onLogin={handleLogin}
           advocates={advocates}
+          isRecoveryMode={isRecoveryMode}
           recoverySession={pendingRecovery}
-          onRecoveryCleared={() => setPendingRecovery(null)}
+          onRecoveryCleared={handleRecoveryCleared}
         />
         {renderToastContainer()}
       </>
