@@ -193,20 +193,49 @@ export default function App() {
     const supabase = getSupabaseClient();
     if (!supabase) return;
 
+    let mounted = true;
+
+    const completeSupabaseAutoAuth = async (email: string, accessToken?: string | null, fromSignInEvent = false) => {
+      if (!mounted) return;
+      if (fromSignInEvent && (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__) {
+        return;
+      }
+
+      let serverResult: Awaited<ReturnType<typeof ChambersCloudService.establishServerSession>> = null;
+      if (!getInMemoryAuthToken()) {
+        serverResult = await ChambersCloudService.establishServerSession(accessToken || null);
+      }
+      if (!mounted) return;
+      if (fromSignInEvent && (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__) {
+        return;
+      }
+
+      // Never mount the Dashboard if the server is reachable yet refused to issue a session token
+      const serverReachable =
+        serverResult !== null || (ChambersCloudService.hasConfirmedServerApi() && !ChambersCloudService.isServerOffline());
+      if (serverReachable && !getInMemoryAuthToken()) {
+        if (!fromSignInEvent) {
+          clearAuthSession();
+          setIsAuthenticated(false);
+        }
+        return;
+      }
+
+      const staffRoster = loadStaffRoster();
+      const matched =
+        (serverResult?.advocate as Advocate | undefined) ||
+        staffRoster.find((a) => a.email.toLowerCase() === email.toLowerCase());
+      if (matched) {
+        justLoggedInAtRef.current = Date.now();
+        setCurrentAdvocate(matched);
+        setIsAuthenticated(true);
+        saveAuthSession(matched, true);
+      }
+    };
+
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user?.email) {
-        if (session.access_token && !getInMemoryAuthToken()) {
-          void ChambersCloudService.establishServerSession(session.access_token);
-        }
-        const staffRoster = loadStaffRoster();
-        const matched = staffRoster.find(
-          (a) => a.email.toLowerCase() === session.user.email?.toLowerCase()
-        );
-        if (matched) {
-          setCurrentAdvocate(matched);
-          setIsAuthenticated(true);
-          saveAuthSession(matched, true);
-        }
+        void completeSupabaseAutoAuth(session.user.email, session.access_token, false);
       }
     });
 
@@ -214,18 +243,7 @@ export default function App() {
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (event === 'SIGNED_IN' && session?.user?.email) {
-        if (session.access_token && !getInMemoryAuthToken()) {
-          void ChambersCloudService.establishServerSession(session.access_token);
-        }
-        const staffRoster = loadStaffRoster();
-        const matched = staffRoster.find(
-          (a) => a.email.toLowerCase() === session.user.email?.toLowerCase()
-        );
-        if (matched) {
-          setCurrentAdvocate(matched);
-          setIsAuthenticated(true);
-          saveAuthSession(matched, true);
-        }
+        await completeSupabaseAutoAuth(session.user.email, session.access_token, true);
       } else if (event === 'SIGNED_OUT') {
         // Ignore transient sign-outs triggered while switching users, right after login, or while an active server session exists
         if (
@@ -247,6 +265,7 @@ export default function App() {
     });
 
     return () => {
+      mounted = false;
       subscription.unsubscribe();
     };
   }, []);
@@ -296,6 +315,19 @@ export default function App() {
           if (sessionData.advocate) {
             serverAdvocate = sessionData.advocate as Advocate;
           }
+        } else if (
+          active &&
+          sessionData !== null &&
+          !sessionData.authenticated &&
+          !getInMemoryAuthToken() &&
+          justLoggedInAtRef.current === 0
+        ) {
+          const supabaseClient = getSupabaseClient();
+          const sbWrap = supabaseClient ? await supabaseClient.auth.getSession().catch(() => null) : null;
+          if (!sbWrap?.data?.session?.access_token) {
+            clearAuthSession();
+            setIsAuthenticated(false);
+          }
         }
       } catch {
         // Ignore network errors
@@ -335,6 +367,11 @@ export default function App() {
 
   // Auth Handlers
   const handleLogin = (advocate: Advocate) => {
+    const serverReachable = ChambersCloudService.hasConfirmedServerApi() && !ChambersCloudService.isServerOffline();
+    if (serverReachable && !getInMemoryAuthToken()) {
+      toast.error('Login did not establish an active server session token. Please sign in again.');
+      return;
+    }
     justLoggedInAtRef.current = Date.now();
     ChambersCloudService.resetServerApiCooldown();
     setCurrentAdvocate(advocate);
@@ -438,8 +475,10 @@ export default function App() {
           );
           return;
         }
+        const detail = snapshot.authError || recon.error;
         toast.warning(
-          'Your browser has no active session token. Please use "Sign out" in the sidebar and sign back in.'
+          detail ||
+            'Your browser has no active session token. Please use "Sign out" in the sidebar and sign back in.'
         );
       }
     } catch {
@@ -605,6 +644,8 @@ export default function App() {
         // If snapshot reported authRequired, try recovering the server session once via cookie or Supabase JWT before giving up
         let recoveredSessionStatus: {
           authenticated?: boolean;
+          code?: string | null;
+          error?: string | null;
           sessionSecretConfigured?: boolean;
           supabaseConfigured?: boolean;
         } | null = null;
@@ -637,11 +678,13 @@ export default function App() {
             return;
           }
 
+          const serverReason = snapshot.authError || recoveredSessionStatus?.error;
           setCloudSyncIssue({
             authRequired: true,
             mattersNotice: missingPersistentSecret
               ? 'Server session verification failed across serverless invocations because SESSION_SECRET (or SUPABASE_SERVICE_ROLE_KEY) is not set in Vercel Environment Variables.'
-              : 'Server session token was not accepted while loading protected matters & fee notes. Open Database Health Check in Settings or sign out and sign back in.',
+              : serverReason ||
+                'Server session token was not accepted while loading protected matters & fee notes. Open Database Health Check in Settings or sign out and sign back in.',
           });
         } else if (snapshot.serverUnconfigured) {
           if (!isSupabaseConfigured() && !hasShownConfigWarningRef.current) {

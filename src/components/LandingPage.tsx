@@ -33,7 +33,7 @@ import { recordLoginAttempt } from '../utils/authAuditStorage';
 import { dispatchPasswordResetEmail } from '../utils/assignmentNotificationService';
 import { getSupabaseClient } from '../utils/supabaseClient';
 import { ChambersCloudService } from '../services/chambersCloudService';
-import { getInMemoryAuthToken, setInMemoryAuthToken } from '../utils/authTokenMemory';
+import { clearInMemoryAuthToken, getInMemoryAuthToken, setInMemoryAuthToken } from '../utils/authTokenMemory';
 
 interface LandingPageProps {
   onLogin: (advocate: Advocate) => void;
@@ -161,8 +161,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
     }
 
     setIsLoading(true);
+    clearInMemoryAuthToken();
+    (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__ = true;
 
     const reportAuthFailure = (msg: string, matchedAdv?: Advocate | null) => {
+      clearInMemoryAuthToken();
       recordLoginAttempt({
         identifier,
         advocate: matchedAdv ?? findAdvocate(identifier) ?? null,
@@ -251,16 +254,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           serverReachable = false;
         } else if (loginRes.ok) {
           const loginData = await loginRes.json();
-          if (loginData?.success && loginData?.advocate && loginData?.token) {
+          const issuedToken = typeof loginData?.token === 'string' ? loginData.token.trim() : '';
+          if (loginData?.success && loginData?.advocate && issuedToken) {
             ChambersCloudService.resetServerApiCooldown();
-            setInMemoryAuthToken(loginData.token);
+            setInMemoryAuthToken(issuedToken);
             hasServerToken = true;
             serverVerifiedAdvocate = loginData.advocate as Advocate;
             serverAuthSyncedSupabase = Boolean(loginData.supabaseAuthSynced);
             authUserEmail = normalizeEmailValue(loginData.advocate.email || targetEmail);
             authSuccessful = true;
           } else {
-            serverAuthError = loginData?.error || 'Server login did not issue a session token.';
+            serverAuthError = loginData?.error || 'Server login did not issue a valid session token.';
           }
         } else if (loginRes.status === 403) {
           const errData = await loginRes.json().catch(() => null);
@@ -341,19 +345,30 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           }
 
           if (!signInError && signInData?.user) {
-            authSuccessful = true;
             serverConfirmedWrongPassword = false;
             authUserEmail = normalizeEmailValue(signInData.user.email || authUserEmail);
             const sbAccessToken = signInData?.session?.access_token || null;
             if (!hasServerToken && sbAccessToken) {
-              setInMemoryAuthToken(sbAccessToken);
               const established = await ChambersCloudService.establishServerSession(sbAccessToken);
-              if (established?.authenticated && established?.token) {
+              const issuedFromSession =
+                established?.authenticated && typeof established?.token === 'string'
+                  ? established.token.trim()
+                  : '';
+              if (issuedFromSession) {
+                setInMemoryAuthToken(issuedFromSession);
                 hasServerToken = true;
-                if (!serverVerifiedAdvocate && established.advocate) {
+                authSuccessful = true;
+                if (!serverVerifiedAdvocate && established?.advocate) {
                   serverVerifiedAdvocate = established.advocate as Advocate;
                 }
+              } else if (established && !established.authenticated) {
+                serverAuthError = established.error || serverAuthError;
               }
+            } else if (hasServerToken || !serverReachable) {
+              authSuccessful = true;
+            }
+            if (!serverReachable) {
+              authSuccessful = true;
             }
           } else if (!authSuccessful) {
             if (!serverReachable && matched && rosterCheck.valid) {
@@ -366,11 +381,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                 });
                 const signUpToken = signUpData?.session?.access_token || null;
                 if (!hasServerToken && signUpToken) {
-                  setInMemoryAuthToken(signUpToken);
                   const established = await ChambersCloudService.establishServerSession(signUpToken);
-                  if (established?.authenticated && established?.token) {
+                  const issuedFromSignUp =
+                    established?.authenticated && typeof established?.token === 'string'
+                      ? established.token.trim()
+                      : '';
+                  if (issuedFromSignUp) {
+                    setInMemoryAuthToken(issuedFromSignUp);
                     hasServerToken = true;
                     authSuccessful = true;
+                  } else if (established && !established.authenticated) {
+                    serverAuthError = established.error || serverAuthError;
                   }
                 }
               } catch {
@@ -407,14 +428,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           }
         } else {
           if (hasActiveSupabaseSession && !hasServerToken && existingSupabaseAccessToken) {
-            setInMemoryAuthToken(existingSupabaseAccessToken);
             const established = await ChambersCloudService.establishServerSession(existingSupabaseAccessToken);
-            if (established?.authenticated && established?.token) {
+            const issuedFromExisting =
+              established?.authenticated && typeof established?.token === 'string'
+                ? established.token.trim()
+                : '';
+            if (issuedFromExisting) {
+              setInMemoryAuthToken(issuedFromExisting);
               hasServerToken = true;
               authSuccessful = true;
-              if (!serverVerifiedAdvocate && established.advocate) {
+              if (!serverVerifiedAdvocate && established?.advocate) {
                 serverVerifiedAdvocate = established.advocate as Advocate;
               }
+            } else if (established && !established.authenticated) {
+              serverAuthError = established.error || serverAuthError;
             }
           }
           if (!authSuccessful) {
@@ -455,20 +482,37 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
         }
       }
 
-      if (authSuccessful) {
-        if (serverReachable && !hasServerToken) {
+      if (authSuccessful || serverReachable) {
+        if (serverReachable && (!hasServerToken || !getInMemoryAuthToken())) {
           const established = await ChambersCloudService.establishServerSession(getInMemoryAuthToken());
-          if (established?.authenticated && established?.token) {
+          const issuedRecovered =
+            established?.authenticated && typeof established?.token === 'string'
+              ? established.token.trim()
+              : '';
+          if (issuedRecovered) {
+            setInMemoryAuthToken(issuedRecovered);
             hasServerToken = true;
-            if (!serverVerifiedAdvocate && established.advocate) {
+            authSuccessful = true;
+            if (!serverVerifiedAdvocate && established?.advocate) {
               serverVerifiedAdvocate = established.advocate as Advocate;
             }
+          } else if (established && !established.authenticated) {
+            serverAuthError = established.error || serverAuthError;
           }
         }
 
-        if (serverReachable && !hasServerToken) {
+        if (serverReachable && (!hasServerToken || !getInMemoryAuthToken())) {
           reportAuthFailure(
-            serverAuthError || 'Authentication succeeded locally, but the server did not issue a valid session token. Please try again or contact your administrator.',
+            serverAuthError ||
+              'Authentication did not produce an active server session token. Please check your credentials or server logs.',
+            matched
+          );
+          return;
+        }
+
+        if (!authSuccessful) {
+          reportAuthFailure(
+            serverAuthError || 'Unable to verify credentials. Please try again.',
             matched
           );
           return;
@@ -547,6 +591,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       const msg = err?.message || 'Invalid email or password. Please verify and try again.';
       reportAuthFailure(msg, findAdvocate(identifier) || null);
     } finally {
+      (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__ = false;
       setIsLoading(false);
     }
   };

@@ -930,6 +930,8 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
   leaveRequests: LeaveRequest[];
   leaveBalances: LeaveBalance[];
   authRequired?: boolean;
+  authError?: string | null;
+  authCode?: string | null;
   serverUnconfigured?: boolean;
   snapshotMeta?: {
     callerId?: string;
@@ -1088,6 +1090,8 @@ export async function syncAllChambersDataFromCloud(user: Advocate): Promise<{
     leaveRequests: leaveRequests != null ? leaveRequests : loadSavedLeaveRequests(),
     leaveBalances: leaveBalances != null ? leaveBalances : loadSavedLeaveBalances(),
     authRequired,
+    authError: snapshot?.authError || null,
+    authCode: snapshot?.authCode || null,
     serverUnconfigured,
     snapshotMeta: snapshot?.meta,
   };

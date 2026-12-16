@@ -822,10 +822,19 @@ export function mapClientLeaveBalanceToSupabase(lb: LeaveBalance): any {
 
 export class ChambersCloudService {
   private static serverApiCooldownUntil = 0;
+  private static confirmedServerApi = false;
 
   static resetServerApiCooldown(): void {
     this.serverApiCooldownUntil = 0;
     this.sessionWarmPromise = null;
+  }
+
+  static isServerOffline(): boolean {
+    return this.isServerApiCoolingDown();
+  }
+
+  static hasConfirmedServerApi(): boolean {
+    return this.confirmedServerApi;
   }
 
   private static isServerApiCoolingDown(): boolean {
@@ -852,6 +861,8 @@ export class ChambersCloudService {
     authenticated: boolean;
     token?: string | null;
     advocate?: any;
+    code?: string | null;
+    error?: string | null;
     supabaseConfigured?: boolean;
     sessionSecretConfigured?: boolean;
   } | null> {
@@ -859,7 +870,7 @@ export class ChambersCloudService {
     try {
       const authToken = (bearerToken || getInMemoryAuthToken() || '').trim();
       const headers: Record<string, string> = {};
-      if (authToken) {
+      if (authToken && authToken !== 'null' && authToken !== 'undefined') {
         headers.Authorization = `Bearer ${authToken}`;
       }
       const res = await fetch('/api/auth/session', {
@@ -871,8 +882,15 @@ export class ChambersCloudService {
         this.markServerApiUnavailable();
         return null;
       }
-      if (!res.ok) return null;
+      this.confirmedServerApi = true;
       const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        return {
+          authenticated: false,
+          code: data?.code || `HTTP_${res.status}`,
+          error: data?.error || `Session endpoint returned HTTP ${res.status}.`,
+        };
+      }
       if (data?.authenticated && typeof data?.token === 'string' && data.token.trim()) {
         setInMemoryAuthToken(data.token.trim());
         this.serverApiCooldownUntil = 0;
@@ -886,6 +904,8 @@ export class ChambersCloudService {
   static async reconnectSession(): Promise<{
     reconnected: boolean;
     authenticated: boolean;
+    code?: string | null;
+    error?: string | null;
     sessionSecretConfigured?: boolean;
     supabaseConfigured?: boolean;
   }> {
@@ -908,6 +928,8 @@ export class ChambersCloudService {
       return {
         reconnected: true,
         authenticated: true,
+        code: null,
+        error: null,
         sessionSecretConfigured: firstAttempt.sessionSecretConfigured,
         supabaseConfigured: firstAttempt.supabaseConfigured,
       };
@@ -919,6 +941,8 @@ export class ChambersCloudService {
         return {
           reconnected: true,
           authenticated: true,
+          code: null,
+          error: null,
           sessionSecretConfigured: jwtAttempt.sessionSecretConfigured,
           supabaseConfigured: jwtAttempt.supabaseConfigured,
         };
@@ -926,6 +950,8 @@ export class ChambersCloudService {
       return {
         reconnected: false,
         authenticated: false,
+        code: jwtAttempt?.code || firstAttempt?.code || null,
+        error: jwtAttempt?.error || firstAttempt?.error || null,
         sessionSecretConfigured: jwtAttempt?.sessionSecretConfigured,
         supabaseConfigured: jwtAttempt?.supabaseConfigured,
       };
@@ -934,6 +960,8 @@ export class ChambersCloudService {
     return {
       reconnected: false,
       authenticated: false,
+      code: firstAttempt?.code || null,
+      error: firstAttempt?.error || null,
       sessionSecretConfigured: firstAttempt?.sessionSecretConfigured,
       supabaseConfigured: firstAttempt?.supabaseConfigured,
     };
@@ -1208,6 +1236,8 @@ export class ChambersCloudService {
       tableErrors?: Record<string, string>;
     };
     authRequired?: boolean;
+    authError?: string | null;
+    authCode?: string | null;
     serverUnconfigured?: boolean;
   } | null> {
     if (this.isServerApiCoolingDown()) return null;
@@ -1217,8 +1247,14 @@ export class ChambersCloudService {
         this.markServerApiUnavailable();
         return null;
       }
+      this.confirmedServerApi = true;
       if (res.status === 401) {
-        return { authRequired: true };
+        const errData = await res.json().catch(() => null);
+        return {
+          authRequired: true,
+          authError: errData?.error || null,
+          authCode: errData?.code || null,
+        };
       }
       if (res.status === 503) {
         return { serverUnconfigured: true };

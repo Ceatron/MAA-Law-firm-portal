@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { Express, Request, Response, NextFunction } from 'express';
-import { getPublicAuthSupabase, getServerSupabase } from './supabaseServer.js';
+import { getPublicAuthSupabase, getServerAuthVerificationClient, getServerSupabase } from './supabaseServer.js';
 
 const REPO_DATA_DIR = path.join(process.cwd(), 'data');
 const DATA_DIR = process.env.VERCEL ? path.join(os.tmpdir(), 'chambers_data') : REPO_DATA_DIR;
@@ -389,25 +389,60 @@ function signSessionToken(staff: ServerStaffRecord): string {
   return `${encoded}.${sig}`;
 }
 
-function verifySessionToken(token: string): SessionPayload | null {
+function verifySessionTokenDetailed(token: string): {
+  payload: SessionPayload | null;
+  failureCode: string | null;
+  failureReason: string | null;
+} {
   try {
     const parts = token.split('.');
-    if (parts.length !== 2) return null;
+    if (parts.length !== 2) {
+      return {
+        payload: null,
+        failureCode: 'HMAC_MALFORMED',
+        failureReason: 'Session token did not match signed payload.signature format.',
+      };
+    }
     const [encoded, sig] = parts;
     const expectedSig = crypto.createHmac('sha256', getSigningSecret()).update(encoded).digest('base64url');
     const sigBuf = Buffer.from(sig, 'utf-8');
     const expectedBuf = Buffer.from(expectedSig, 'utf-8');
     if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
-      return null;
+      return {
+        payload: null,
+        failureCode: 'HMAC_SIGNATURE_MISMATCH',
+        failureReason: hasPersistentSigningSecret()
+          ? 'Session token HMAC signature did not match the server signing key.'
+          : 'Session token HMAC signature mismatch: SESSION_SECRET and SUPABASE_SERVICE_ROLE_KEY are missing on Vercel.',
+      };
     }
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as SessionPayload;
-    if (!payload.sub || !payload.exp || payload.exp < Date.now()) {
-      return null;
+    if (!payload.sub || !payload.exp) {
+      return {
+        payload: null,
+        failureCode: 'HMAC_MALFORMED',
+        failureReason: 'Session token payload is missing required subject or expiry fields.',
+      };
     }
-    return payload;
+    if (payload.exp < Date.now()) {
+      return {
+        payload: null,
+        failureCode: 'HMAC_EXPIRED',
+        failureReason: 'Signed session token has expired. Please sign in again.',
+      };
+    }
+    return { payload, failureCode: null, failureReason: null };
   } catch {
-    return null;
+    return {
+      payload: null,
+      failureCode: 'HMAC_MALFORMED',
+      failureReason: 'Session token could not be decoded.',
+    };
   }
+}
+
+function verifySessionToken(token: string): SessionPayload | null {
+  return verifySessionTokenDetailed(token).payload;
 }
 
 function parseCookieValue(req: Request, cookieName: string): string | null {
@@ -419,12 +454,18 @@ function parseCookieValue(req: Request, cookieName: string): string | null {
     if (idx <= 0) continue;
     const key = pair.slice(0, idx).trim();
     if (key === cookieName) {
-      const val = pair.slice(idx + 1).trim();
+      const rawVal = pair.slice(idx + 1).trim();
+      let decoded = rawVal;
       try {
-        return decodeURIComponent(val);
+        decoded = decodeURIComponent(rawVal);
       } catch {
-        return val;
+        decoded = rawVal;
       }
+      const trimmed = decoded.trim();
+      if (!trimmed || trimmed === 'null' || trimmed === 'undefined') {
+        return null;
+      }
+      return trimmed;
     }
   }
   return null;
@@ -519,20 +560,86 @@ function mapSupabaseStaffRow(staffRow: any, fallback?: Partial<ServerStaffRecord
   };
 }
 
-async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecord | null> {
-  const authHeader = req.headers.authorization || '';
-  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const cookieToken = parseCookieValue(req, 'chambers_session') || '';
-  const token = bearerToken || cookieToken;
-  if (!token) return null;
+interface AuthResolutionResult {
+  caller: ServerStaffRecord | null;
+  tokenSource: 'bearer' | 'cookie' | 'none';
+  tokenKind: 'hmac' | 'jwt' | 'malformed' | 'none';
+  failureCode: string | null;
+  failureReason: string | null;
+}
 
+function extractRequestAuthToken(req: Request): {
+  token: string;
+  tokenSource: 'bearer' | 'cookie' | 'none';
+} {
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const rawBearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearerToken = rawBearer && rawBearer !== 'null' && rawBearer !== 'undefined' ? rawBearer : '';
+  if (bearerToken) {
+    return { token: bearerToken, tokenSource: 'bearer' };
+  }
+  const cookieToken = parseCookieValue(req, 'chambers_session') || '';
+  if (cookieToken) {
+    return { token: cookieToken, tokenSource: 'cookie' };
+  }
+  return { token: '', tokenSource: 'none' };
+}
+
+function logAuth401Diagnostic(req: Request, route: string, authResult: AuthResolutionResult): void {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  console.error(
+    '[Chambers Auth 401]',
+    JSON.stringify({
+      route,
+      method: req.method,
+      host,
+      hasCookieHeader: Boolean(req.headers.cookie),
+      hasChambersCookie: Boolean(parseCookieValue(req, 'chambers_session')),
+      hasAuthHeader: Boolean(req.headers.authorization),
+      tokenSource: authResult.tokenSource,
+      tokenKind: authResult.tokenKind,
+      failureCode: authResult.failureCode,
+      failureReason: authResult.failureReason,
+      sessionSecretConfigured: hasPersistentSigningSecret(),
+      supabaseConfigured: Boolean(getServerSupabase()),
+      authVerifierConfigured: Boolean(getServerSupabase() || getServerAuthVerificationClient()),
+    })
+  );
+}
+
+async function resolveAuthenticatedStaffWithDiagnostics(req: Request): Promise<AuthResolutionResult> {
+  const { token, tokenSource } = extractRequestAuthToken(req);
+  if (!token) {
+    return {
+      caller: null,
+      tokenSource: 'none',
+      tokenKind: 'none',
+      failureCode: 'NO_TOKEN_IN_REQUEST',
+      failureReason: 'No chambers_session cookie or Authorization Bearer token was sent to the server.',
+    };
+  }
+
+  const partsCount = token.split('.').length;
   const roster = loadServerStaffStore();
   const supabase = getServerSupabase();
-  const publicAuthSupabase = getPublicAuthSupabase();
+  const authVerifier = supabase || getServerAuthVerificationClient();
 
-  // 1. Check server-signed HMAC session token
-  const verified = verifySessionToken(token);
-  if (verified) {
+  // 1. Check server-signed HMAC session token (2-part payload.signature)
+  if (partsCount === 2) {
+    const verification = verifySessionTokenDetailed(token);
+    const verified = verification.payload;
+    if (!verified) {
+      return {
+        caller: null,
+        tokenSource,
+        tokenKind: 'hmac',
+        failureCode: verification.failureCode || 'HMAC_INVALID',
+        failureReason: verification.failureReason || 'Server session token failed verification.',
+      };
+    }
+
     const cleanVerifiedEmail = normalizeEmail(verified.email);
     const localMatch =
       roster.find(
@@ -554,7 +661,16 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
           if (Array.isArray(staffRows) && staffRows.length > 0) {
             const exactEmailRow = staffRows.find((r) => normalizeEmail(r.email) === cleanVerifiedEmail);
             const staffRow = exactEmailRow || staffRows[0];
-            return mapSupabaseStaffRow(staffRow, localMatch || { id: verified.sub, email: verified.email, role: verified.role });
+            return {
+              caller: mapSupabaseStaffRow(
+                staffRow,
+                localMatch || { id: verified.sub, email: verified.email, role: verified.role }
+              ),
+              tokenSource,
+              tokenKind: 'hmac',
+              failureCode: null,
+              failureReason: null,
+            };
           }
         }
       } catch {
@@ -562,82 +678,137 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
       }
     }
 
-    if (localMatch) return localMatch;
+    if (localMatch) {
+      return {
+        caller: localMatch,
+        tokenSource,
+        tokenKind: 'hmac',
+        failureCode: null,
+        failureReason: null,
+      };
+    }
 
     // Never discard a cryptographically valid HMAC token on a cold serverless store or transient DB lookup miss
     if (cleanVerifiedEmail) {
       const roleLower = (verified.role || '').toLowerCase();
       return {
-        id: verified.sub,
-        name: cleanVerifiedEmail.split('@')[0],
-        title: verified.role || 'Advocate',
-        lskRollNo: '',
-        avatar: '/avatars/african_lawyer.jpg',
-        email: cleanVerifiedEmail,
-        phone: '',
-        practiceArea: 'Commercial Law',
-        activeCasesCount: 0,
-        billableHoursThisMonth: 0,
-        billingRatePerHour: 0,
-        role: verified.role || 'Advocate',
-        status: 'Active',
-        joinedDate: new Date().toISOString().split('T')[0],
-        isDeveloper: verified.sub === 'dev-admin',
-        isSystemAdmin: verified.sub === 'dev-admin' || roleLower === 'system admin' || roleLower === 'system administrator',
-        permissions: {},
-        passwordHash: '',
+        caller: {
+          id: verified.sub,
+          name: cleanVerifiedEmail.split('@')[0],
+          title: verified.role || 'Advocate',
+          lskRollNo: '',
+          avatar: '/avatars/african_lawyer.jpg',
+          email: cleanVerifiedEmail,
+          phone: '',
+          practiceArea: 'Commercial Law',
+          activeCasesCount: 0,
+          billableHoursThisMonth: 0,
+          billingRatePerHour: 0,
+          role: verified.role || 'Advocate',
+          status: 'Active',
+          joinedDate: new Date().toISOString().split('T')[0],
+          isDeveloper: verified.sub === 'dev-admin',
+          isSystemAdmin:
+            verified.sub === 'dev-admin' || roleLower === 'system admin' || roleLower === 'system administrator',
+          permissions: {},
+          passwordHash: '',
+        },
+        tokenSource,
+        tokenKind: 'hmac',
+        failureCode: null,
+        failureReason: null,
       };
     }
 
-    return null;
+    return {
+      caller: null,
+      tokenSource,
+      tokenKind: 'hmac',
+      failureCode: 'HMAC_NO_EMAIL',
+      failureReason: 'Signed session token did not contain a valid advocate email.',
+    };
   }
 
-  // 2. Fallback: verify Supabase JWT using service-role or public anon auth client
-  const authVerifier = supabase || publicAuthSupabase;
-  if (authVerifier) {
+  // 2. Fallback: verify Supabase JWT (3-part header.payload.signature) using service-role or public anon auth client
+  if (partsCount === 3) {
+    if (!authVerifier) {
+      return {
+        caller: null,
+        tokenSource,
+        tokenKind: 'jwt',
+        failureCode: 'SUPABASE_CLIENT_UNCONFIGURED',
+        failureReason:
+          'Server cannot verify Supabase Auth JWT because SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY / VITE_SUPABASE_ANON_KEY are missing.',
+      };
+    }
+
     try {
       const { data, error } = await authVerifier.auth.getUser(token);
-      if (!error && data?.user?.email) {
-        const userEmail = normalizeEmail(data.user.email);
-        const userId = String(data.user.id || '').trim();
-        const rosterMatch =
-          roster.find((s) => normalizeEmail(s.email) === userEmail) ||
-          (userId ? roster.find((s) => s.id === userId) : undefined) ||
-          null;
-        if (supabase) {
-          try {
-            const orClauses = [
-              userEmail ? `email.ilike.${userEmail}` : '',
-              userId ? `id.eq.${userId}` : '',
-            ].filter(Boolean);
-            const { data: staffRows } = await supabase
-              .from('staff_users')
-              .select('*')
-              .or(orClauses.join(','))
-              .limit(5);
-            if (Array.isArray(staffRows) && staffRows.length > 0) {
-              const exactEmailRow = staffRows.find((r) => normalizeEmail(r.email) === userEmail);
-              const staffRow = exactEmailRow || staffRows[0];
-              return mapSupabaseStaffRow(staffRow, rosterMatch || { id: userId || userEmail, email: userEmail });
-            }
-          } catch {
-            // Fall back to roster match or authenticated Supabase user metadata below
-          }
-        }
-
-        if (rosterMatch) return rosterMatch;
-
-        // Authenticated Supabase Auth user with no local/staff_users row yet: preserve valid authenticated identity
-        const metaRole =
-          (data.user.app_metadata as any)?.role ||
-          (data.user.user_metadata as any)?.role ||
-          'Advocate';
-        const metaName =
-          (data.user.user_metadata as any)?.full_name ||
-          (data.user.user_metadata as any)?.name ||
-          userEmail.split('@')[0];
-
+      if (error || !data?.user?.email) {
         return {
+          caller: null,
+          tokenSource,
+          tokenKind: 'jwt',
+          failureCode: 'SUPABASE_JWT_REJECTED',
+          failureReason: error?.message || 'Supabase Auth rejected the supplied access token.',
+        };
+      }
+
+      const userEmail = normalizeEmail(data.user.email);
+      const userId = String(data.user.id || '').trim();
+      const rosterMatch =
+        roster.find((s) => normalizeEmail(s.email) === userEmail) ||
+        (userId ? roster.find((s) => s.id === userId) : undefined) ||
+        null;
+
+      if (supabase) {
+        try {
+          const orClauses = [
+            userEmail ? `email.ilike.${userEmail}` : '',
+            userId ? `id.eq.${userId}` : '',
+          ].filter(Boolean);
+          const { data: staffRows } = await supabase
+            .from('staff_users')
+            .select('*')
+            .or(orClauses.join(','))
+            .limit(5);
+          if (Array.isArray(staffRows) && staffRows.length > 0) {
+            const exactEmailRow = staffRows.find((r) => normalizeEmail(r.email) === userEmail);
+            const staffRow = exactEmailRow || staffRows[0];
+            return {
+              caller: mapSupabaseStaffRow(staffRow, rosterMatch || { id: userId || userEmail, email: userEmail }),
+              tokenSource,
+              tokenKind: 'jwt',
+              failureCode: null,
+              failureReason: null,
+            };
+          }
+        } catch {
+          // Fall back to roster match or authenticated Supabase user metadata below
+        }
+      }
+
+      if (rosterMatch) {
+        return {
+          caller: rosterMatch,
+          tokenSource,
+          tokenKind: 'jwt',
+          failureCode: null,
+          failureReason: null,
+        };
+      }
+
+      const metaRole =
+        (data.user.app_metadata as any)?.role ||
+        (data.user.user_metadata as any)?.role ||
+        'Advocate';
+      const metaName =
+        (data.user.user_metadata as any)?.full_name ||
+        (data.user.user_metadata as any)?.name ||
+        userEmail.split('@')[0];
+
+      return {
+        caller: {
           id: String(data.user.id),
           name: String(metaName),
           title: String(metaRole),
@@ -656,14 +827,35 @@ async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecor
           isSystemAdmin: String(metaRole) === 'System Admin',
           permissions: {},
           passwordHash: '',
-        };
-      }
-    } catch {
-      return null;
+        },
+        tokenSource,
+        tokenKind: 'jwt',
+        failureCode: null,
+        failureReason: null,
+      };
+    } catch (err: any) {
+      return {
+        caller: null,
+        tokenSource,
+        tokenKind: 'jwt',
+        failureCode: 'SUPABASE_JWT_ERROR',
+        failureReason: err?.message || 'Unexpected error verifying Supabase Auth token.',
+      };
     }
   }
 
-  return null;
+  return {
+    caller: null,
+    tokenSource,
+    tokenKind: 'malformed',
+    failureCode: 'MALFORMED_TOKEN',
+    failureReason: 'Session token format is invalid.',
+  };
+}
+
+async function resolveAuthenticatedStaff(req: Request): Promise<ServerStaffRecord | null> {
+  const { caller } = await resolveAuthenticatedStaffWithDiagnostics(req);
+  return caller;
 }
 
 function canManageStaff(caller: ServerStaffRecord | null): boolean {
@@ -1003,7 +1195,7 @@ export function registerStaffAuthRoutes(app: Express): void {
 
       // If local passwordHash did not match (e.g. cold Lambda or password changed in Supabase Auth), verify against Supabase Auth
       if (!passwordMatches && !otpMatches) {
-        const publicAuth = getPublicAuthSupabase();
+        const publicAuth = getServerAuthVerificationClient();
         const candidateEmail = matched
           ? normalizeEmail(matched.email)
           : normalizeEmail(identifier).includes('@')
@@ -1123,26 +1315,33 @@ export function registerStaffAuthRoutes(app: Express): void {
   app.get('/api/auth/session', async (req: Request, res: Response) => {
     noStoreAuthHeaders(res);
     try {
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       let refreshedToken: string | null = null;
       if (caller) {
         refreshedToken = signSessionToken(caller);
         setSessionCookie(res, req, refreshedToken);
+      } else if (authResult.tokenSource !== 'none') {
+        logAuth401Diagnostic(req, '/api/auth/session', authResult);
       }
       return res.json({
         success: true,
         authenticated: Boolean(caller),
         token: refreshedToken,
         advocate: caller ? sanitizeStaffProfile(caller) : null,
+        code: caller ? null : authResult.failureCode,
+        error: caller ? null : authResult.failureReason,
         supabaseConfigured: Boolean(getServerSupabase()),
         sessionSecretConfigured: hasPersistentSigningSecret(),
       });
-    } catch {
+    } catch (err: any) {
       return res.json({
         success: true,
         authenticated: false,
         token: null,
         advocate: null,
+        code: 'SESSION_CHECK_ERROR',
+        error: err?.message || 'Unable to verify active session.',
         supabaseConfigured: Boolean(getServerSupabase()),
         sessionSecretConfigured: hasPersistentSigningSecret(),
       });
@@ -1419,9 +1618,16 @@ export function registerStaffAuthRoutes(app: Express): void {
       if (!isSameOriginAllowed(req)) {
         return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
       }
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/auth/change-password', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
 
       const { currentPassword, newPassword } = req.body || {};
@@ -1682,9 +1888,16 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   app.get('/api/chambers/matters', async (req: Request, res: Response) => {
     try {
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/chambers/matters', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
 
       const supabase = getServerSupabase();
@@ -1748,9 +1961,16 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   app.get('/api/chambers/fee-notes', async (req: Request, res: Response) => {
     try {
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/chambers/fee-notes', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
       if (!hasBillingAccess(caller)) {
         return res.status(403).json({ success: false, error: 'Billing permissions required.' });
@@ -1771,9 +1991,16 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   app.get('/api/chambers/payments', async (req: Request, res: Response) => {
     try {
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/chambers/payments', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
       if (!hasBillingAccess(caller)) {
         return res.status(403).json({ success: false, error: 'Billing permissions required.' });
@@ -1794,9 +2021,16 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   app.get('/api/chambers/quotes', async (req: Request, res: Response) => {
     try {
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/chambers/quotes', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
       if (!hasBillingAccess(caller)) {
         return res.status(403).json({ success: false, error: 'Billing permissions required.' });
@@ -1817,7 +2051,8 @@ export function registerStaffAuthRoutes(app: Express): void {
 
   app.get('/api/chambers/diagnostics', async (req: Request, res: Response) => {
     try {
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       const supabase = getServerSupabase();
       const publicUrlConfigured = Boolean((process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim());
       const publicAnonConfigured = Boolean((process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim());
@@ -1825,12 +2060,14 @@ export function registerStaffAuthRoutes(app: Express): void {
       const sessionSecretConfigured = hasPersistentSigningSecret();
 
       if (!caller) {
+        logAuth401Diagnostic(req, '/api/chambers/diagnostics', authResult);
         return res.status(401).json({
           success: false,
           authenticated: false,
+          code: authResult.failureCode,
           serverSupabaseConfigured: Boolean(supabase),
           env: { publicUrlConfigured, publicAnonConfigured, serviceRoleConfigured, sessionSecretConfigured },
-          error: 'Authentication required for database diagnostics.',
+          error: authResult.failureReason || 'Authentication required for database diagnostics.',
         });
       }
 
@@ -1997,9 +2234,16 @@ export function registerStaffAuthRoutes(app: Express): void {
       if (!isSameOriginAllowed(req)) {
         return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
       }
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/chambers/matters/upsert', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
 
       const supabase = getServerSupabase();
@@ -2101,9 +2345,16 @@ export function registerStaffAuthRoutes(app: Express): void {
       if (!isSameOriginAllowed(req)) {
         return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
       }
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/chambers/matters/:id', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
       if (!canServerDeleteMatters(caller)) {
         return res.status(403).json({ success: false, error: 'Only Managing Advocate or System Admin can delete matters.' });
@@ -2133,9 +2384,16 @@ export function registerStaffAuthRoutes(app: Express): void {
   app.get('/api/chambers/workspace-snapshot', async (req: Request, res: Response) => {
     noStoreAuthHeaders(res);
     try {
-      const caller = await resolveAuthenticatedStaff(req);
+      const authResult = await resolveAuthenticatedStaffWithDiagnostics(req);
+      const caller = authResult.caller;
       if (!caller) {
-        return res.status(401).json({ success: false, error: 'Authentication required.' });
+        logAuth401Diagnostic(req, '/api/chambers/workspace-snapshot', authResult);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          code: authResult.failureCode,
+          error: authResult.failureReason || 'Authentication required.',
+        });
       }
 
       const supabase = getServerSupabase();
