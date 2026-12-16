@@ -18,7 +18,7 @@ RUN npm ci
 COPY . .
 
 # Build Vite frontend and compile server.ts to dist/server.cjs
-RUN npm run build
+RUN npm run build && npm run build:server
 
 # Stage 2: Minimal production runtime
 FROM node:20-alpine AS runner
