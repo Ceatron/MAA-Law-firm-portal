@@ -64,7 +64,7 @@ export const MIGRATION_FLAG_KEY = SUPABASE_MIGRATION_FLAG_KEY;
 export const SUPABASE_MIGRATION_METADATA_KEY = 'migrated_to_supabase_metadata';
 
 export const MIGRATION_STORAGE_KEYS = {
-  STAFF_ROSTER: 'muthoni_ahago_staff_roster_v12',
+  STAFF_ROSTER: 'muthoni_ahago_staff_roster_v15',
   CLIENTS: 'muthoni_ahago_clients_v1',
   MATTERS: 'muthoni_ahago_matters_v1',
   TASKS: 'muthoni_ahago_tasks_v1',
@@ -172,7 +172,7 @@ export const KEY_TABLE_MAP: Record<
   },
   staff_roster: {
     table: 'staff_users',
-    fallbackKeys: ['muthoni_ahago_staff_roster_v12'],
+    fallbackKeys: ['muthoni_ahago_staff_roster_v15', 'muthoni_ahago_staff_roster_v12'],
     label: 'Staff Roster',
   },
 };
@@ -431,13 +431,32 @@ function normalizeRecordForTable(key: LocalStorageKey, record: any, index: numbe
       normalized.status = normalized.status || 'Unbilled';
       break;
 
-    case 'staff_roster':
-      normalized.email = normalized.email || `${normalized.id}@muthoniahagolaw.co.ke`;
-      normalized.title = normalized.title || normalized.role || 'Advocate';
-      normalized.phone = normalized.phone || null;
-      normalized.department = normalized.department || 'Legal';
-      normalized.status = normalized.status || 'Active';
-      break;
+    case 'staff_roster': {
+      const cleanEmail = String(record.email || `${normalized.id}@muthoniahagolaw.co.ke`)
+        .trim()
+        .toLowerCase();
+      return {
+        id: normalized.id,
+        name: String(record.name || cleanEmail.split('@')[0]).trim(),
+        title: String(record.title || record.role || 'Advocate').trim(),
+        lsk_roll_no: record.lsk_roll_no ?? record.lskRollNo ?? null,
+        avatar: record.avatar || '/avatars/african_lawyer.jpg',
+        email: cleanEmail,
+        phone: record.phone || null,
+        practice_area: record.practice_area ?? record.practiceArea ?? 'Commercial Law',
+        active_cases_count: Number(record.active_cases_count ?? record.activeCasesCount ?? 0),
+        billable_hours_this_month: Number(record.billable_hours_this_month ?? record.billableHoursThisMonth ?? 0),
+        billing_rate_per_hour: Number(record.billing_rate_per_hour ?? record.billingRatePerHour ?? 0),
+        role: String(record.role || 'Advocate'),
+        status: String(record.status || 'Active'),
+        joined_date: record.joined_date ?? record.joinedDate ?? null,
+        is_developer: Boolean(record.is_developer ?? record.isDeveloper),
+        is_system_admin: Boolean(record.is_system_admin ?? record.isSystemAdmin),
+        permissions: record.permissions && typeof record.permissions === 'object' ? record.permissions : {},
+        notes: record.notes || null,
+        updated_at: new Date().toISOString(),
+      };
+    }
   }
 
   return normalized;
@@ -577,14 +596,42 @@ export class SupabaseMigrationService {
         continue;
       }
 
+      let recordsToProcess = normalizedRecords;
+
+      // For staff_users, avoid overwriting existing rows or colliding on UNIQUE(email)
+      if (targetTable === 'staff_users' && normalizedRecords.length > 0 && !options?.force) {
+        try {
+          const { data: existingStaff } = await (activeClient.from('staff_users') as any)
+            .select('id, email');
+          if (Array.isArray(existingStaff)) {
+            const existingIds = new Set(existingStaff.map((r: any) => String(r.id || '').trim()));
+            const existingEmails = new Set(
+              existingStaff.map((r: any) => String(r.email || '').trim().toLowerCase())
+            );
+            recordsToProcess = normalizedRecords.filter(
+              (rec) =>
+                !existingIds.has(String(rec.id || '').trim()) &&
+                !existingEmails.has(String(rec.email || '').trim().toLowerCase())
+            );
+          }
+        } catch {
+          // Proceed with upsert if pre-check query is unavailable
+        }
+      }
+
+      if (recordsToProcess.length === 0) {
+        resultsByKey[key] = keyResult;
+        continue;
+      }
+
       const chunkSize = 50;
-      for (let i = 0; i < normalizedRecords.length; i += chunkSize) {
-        const chunk = normalizedRecords.slice(i, i + chunkSize);
+      for (let i = 0; i < recordsToProcess.length; i += chunkSize) {
+        const chunk = recordsToProcess.slice(i, i + chunkSize);
 
         try {
           const { error: batchError } = await (activeClient.from(targetTable) as any).upsert(chunk, {
             onConflict: 'id',
-            ignoreDuplicates: false,
+            ignoreDuplicates: targetTable === 'staff_users' && !options?.force,
           });
 
           if (!batchError) {

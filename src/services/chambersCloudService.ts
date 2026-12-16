@@ -3566,6 +3566,39 @@ export class ChambersCloudService {
     }
   }
 
+  static async syncMissingStaffToServer(staffList: Advocate[]): Promise<{
+    success: boolean;
+    totalChecked?: number;
+    insertedCount?: number;
+    skippedExistingCount?: number;
+    failedCount?: number;
+    authCreatedCount?: number;
+    missingAuthEmails?: string[];
+    error?: string;
+  }> {
+    const token = await this.getBestAuthToken();
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch('/api/staff/sync-missing', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ staffList }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) {
+        return {
+          success: false,
+          error: data?.error || `Sync failed with HTTP ${res.status}`,
+        };
+      }
+      return data;
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Unable to reach staff sync endpoint.' };
+    }
+  }
+
   static async upsertStaffUser(staff: Advocate): Promise<CloudOperationResult> {
     const supabase = getSupabaseClient();
     if (!supabase || !isSupabaseConfigured()) {
@@ -3576,13 +3609,27 @@ export class ChambersCloudService {
     }
 
     try {
+      const cleanEmail = String(staff.email || '').trim().toLowerCase();
+      let targetId = String(staff.id);
+
+      if (cleanEmail) {
+        const { data: existingByEmail } = await (supabase as any)
+          .from('staff_users')
+          .select('id')
+          .ilike('email', cleanEmail)
+          .maybeSingle();
+        if (existingByEmail?.id) {
+          targetId = String(existingByEmail.id);
+        }
+      }
+
       const payload = {
-        id: String(staff.id),
+        id: targetId,
         name: String(staff.name || '').trim(),
         title: String(staff.title || staff.role || 'Advocate').trim(),
         lsk_roll_no: staff.lskRollNo || null,
         avatar: staff.avatar || '/avatars/african_lawyer.jpg',
-        email: String(staff.email || '').trim().toLowerCase(),
+        email: cleanEmail,
         phone: staff.phone || null,
         practice_area: staff.practiceArea || 'Commercial Law',
         active_cases_count: Number(staff.activeCasesCount || 0),

@@ -616,36 +616,120 @@ function canManageStaff(caller: ServerStaffRecord | null): boolean {
   );
 }
 
-async function syncStaffToSupabase(record: ServerStaffRecord): Promise<void> {
+interface StaffSupabaseSyncResult {
+  synced: boolean;
+  action: 'inserted' | 'updated' | 'skipped_existing' | 'unconfigured' | 'error';
+  error?: string;
+}
+
+async function syncStaffToSupabase(
+  record: ServerStaffRecord,
+  options?: { insertOnlyIfMissing?: boolean }
+): Promise<StaffSupabaseSyncResult> {
   const supabase = getServerSupabase();
-  if (!supabase) return;
-  try {
-    await supabase.from('staff_users').upsert(
-      {
-        id: record.id,
-        name: record.name,
-        title: record.title,
-        lsk_roll_no: record.lskRollNo || null,
-        avatar: record.avatar || null,
-        email: normalizeEmail(record.email),
-        phone: record.phone || null,
-        practice_area: record.practiceArea || null,
-        active_cases_count: record.activeCasesCount ?? 0,
-        billable_hours_this_month: record.billableHoursThisMonth ?? 0,
-        billing_rate_per_hour: record.billingRatePerHour ?? 0,
-        role: record.role || 'Advocate',
-        status: record.status || 'Active',
-        joined_date: record.joinedDate || null,
-        is_developer: Boolean(record.isDeveloper),
-        is_system_admin: Boolean(record.isSystemAdmin),
-        permissions: record.permissions || {},
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
-  } catch (err) {
-    console.warn('[Server Staff] Supabase staff_users sync skipped:', err);
+  if (!supabase) return { synced: false, action: 'unconfigured', error: 'Server Supabase client is not configured.' };
+  const cleanEmail = normalizeEmail(record.email);
+  const cleanId = String(record.id || '').trim();
+  if (!cleanId || !cleanEmail) {
+    return { synced: false, action: 'error', error: 'Staff record must include both id and email.' };
   }
+
+  try {
+    const { data: existingById, error: byIdErr } = await supabase
+      .from('staff_users')
+      .select('id, email')
+      .eq('id', cleanId)
+      .maybeSingle();
+
+    if (byIdErr) {
+      console.warn('[Server Staff] staff_users lookup by id failed:', byIdErr.message);
+    }
+
+    const { data: existingByEmail, error: byEmailErr } = await supabase
+      .from('staff_users')
+      .select('id, email')
+      .ilike('email', cleanEmail)
+      .maybeSingle();
+
+    if (byEmailErr) {
+      console.warn('[Server Staff] staff_users lookup by email failed:', byEmailErr.message);
+    }
+
+    const existing = existingById || existingByEmail;
+    if (existing && options?.insertOnlyIfMissing) {
+      return { synced: true, action: 'skipped_existing' };
+    }
+
+    const targetId = String(existing?.id || cleanId);
+    const payload = {
+      id: targetId,
+      name: record.name,
+      title: record.title,
+      lsk_roll_no: record.lskRollNo || null,
+      avatar: record.avatar || null,
+      email: cleanEmail,
+      phone: record.phone || null,
+      practice_area: record.practiceArea || null,
+      active_cases_count: record.activeCasesCount ?? 0,
+      billable_hours_this_month: record.billableHoursThisMonth ?? 0,
+      billing_rate_per_hour: record.billingRatePerHour ?? 0,
+      role: record.role || 'Advocate',
+      status: record.status || 'Active',
+      joined_date: record.joinedDate || null,
+      is_developer: Boolean(record.isDeveloper),
+      is_system_admin: Boolean(record.isSystemAdmin),
+      permissions: record.permissions || {},
+      updated_at: new Date().toISOString(),
+    };
+
+    if (existing) {
+      const { error: updateErr } = await supabase
+        .from('staff_users')
+        .update(payload)
+        .eq('id', targetId);
+      if (updateErr) {
+        console.warn('[Server Staff] staff_users update failed:', updateErr.message);
+        return { synced: false, action: 'error', error: updateErr.message };
+      }
+      return { synced: true, action: 'updated' };
+    }
+
+    const { error: insertErr } = await supabase
+      .from('staff_users')
+      .insert(payload);
+    if (insertErr) {
+      console.warn('[Server Staff] staff_users insert failed:', insertErr.message);
+      return { synced: false, action: 'error', error: insertErr.message };
+    }
+    return { synced: true, action: 'inserted' };
+  } catch (err: any) {
+    console.warn('[Server Staff] Supabase staff_users sync skipped:', err?.message || err);
+    return { synced: false, action: 'error', error: err?.message || 'Unexpected Supabase sync error' };
+  }
+}
+
+async function listAllSupabaseAuthEmails(
+  supabase: NonNullable<ReturnType<typeof getServerSupabase>>
+): Promise<Map<string, string>> {
+  const emailToUid = new Map<string, string>();
+  try {
+    for (let page = 1; page <= 10; page++) {
+      const { data: listData, error: listErr } = await supabase.auth.admin.listUsers({
+        page,
+        perPage: 200,
+      });
+      if (listErr) break;
+      const users = ((listData as any)?.users || []) as Array<{ id: string; email?: string }>;
+      for (const u of users) {
+        const clean = normalizeEmail(u.email);
+        if (clean && u.id) emailToUid.set(clean, String(u.id));
+      }
+      if (users.length < 200) break;
+    }
+  } catch {
+    // ignore listUsers failures
+  }
+  return emailToUid;
 }
 
 async function syncSupabaseAuthAccount(email: string, plainPassword: string): Promise<boolean> {
@@ -654,26 +738,22 @@ async function syncSupabaseAuthAccount(email: string, plainPassword: string): Pr
     return false;
   }
   const cleanEmail = normalizeEmail(email);
+  const cleanPass = plainPassword.trim();
   try {
     const { data: created, error: createErr } = await supabase.auth.admin.createUser({
       email: cleanEmail,
-      password: plainPassword,
+      password: cleanPass,
       email_confirm: true,
     });
     if (!createErr && created?.user) {
       return true;
     }
     // User already exists in Supabase Auth: locate and sync password so client JWT sign-in succeeds cleanly
-    const { data: listData, error: listErr } = await supabase.auth.admin.listUsers({
-      page: 1,
-      perPage: 200,
-    });
-    const users = ((listData as any)?.users || []) as Array<{ id: string; email?: string }>;
-    if (listErr || users.length === 0) return false;
-    const existing = users.find((u) => normalizeEmail(u.email) === cleanEmail);
-    if (!existing) return false;
-    const { error: updateErr } = await supabase.auth.admin.updateUserById(existing.id, {
-      password: plainPassword,
+    const emailToUid = await listAllSupabaseAuthEmails(supabase);
+    const existingId = emailToUid.get(cleanEmail);
+    if (!existingId) return false;
+    const { error: updateErr } = await supabase.auth.admin.updateUserById(existingId, {
+      password: cleanPass,
       email_confirm: true,
     });
     return !updateErr;
@@ -972,14 +1052,163 @@ export function registerStaffAuthRoutes(app: Express): void {
       }
 
       saveServerStaffStore(roster);
-      await syncStaffToSupabase(updatedRecord);
+      const staffSyncRes = await syncStaffToSupabase(updatedRecord);
+      let supabaseAuthSynced = false;
       if (typeof password === 'string' && password.trim().length >= 6) {
-        await syncSupabaseAuthAccount(updatedRecord.email, password.trim());
+        supabaseAuthSynced = await syncSupabaseAuthAccount(updatedRecord.email, password.trim());
       }
 
-      return res.json({ success: true, staff: sanitizeStaffProfile(updatedRecord) });
+      return res.json({
+        success: true,
+        staff: sanitizeStaffProfile(updatedRecord),
+        supabaseSynced: staffSyncRes.synced,
+        supabaseSyncAction: staffSyncRes.action,
+        supabaseSyncError: staffSyncRes.error,
+        supabaseAuthSynced,
+      });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to save staff member.' });
+    }
+  });
+
+  // Additive-only sync: inserts any missing staff from server/local roster into Supabase staff_users
+  // without overwriting existing Supabase rows or disrupting active sessions.
+  app.post('/api/staff/sync-missing', async (req: Request, res: Response) => {
+    try {
+      if (!isSameOriginAllowed(req)) {
+        return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+      }
+      const caller = await resolveAuthenticatedStaff(req);
+      if (!canManageStaff(caller)) {
+        return res.status(403).json({ success: false, error: 'Admin authorization required to sync staff.' });
+      }
+
+      const supabase = getServerSupabase();
+      if (!supabase) {
+        return res.status(503).json({
+          success: false,
+          configured: false,
+          error: 'Server Supabase connection is not configured.',
+        });
+      }
+
+      const roster = loadServerStaffStore();
+      const incomingList = Array.isArray(req.body?.staffList) ? req.body.staffList : [];
+      const passwordByEmail = new Map<string, string>();
+      let serverStoreUpdated = false;
+
+      for (const raw of incomingList) {
+        if (!raw || typeof raw !== 'object') continue;
+        const cleanEmail = normalizeEmail(raw.email);
+        if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) continue;
+        if (typeof raw.password === 'string' && raw.password.trim().length >= 6) {
+          passwordByEmail.set(cleanEmail, raw.password.trim());
+        }
+
+        const existsInServer = roster.some(
+          (s) => (raw.id && s.id === String(raw.id)) || normalizeEmail(s.email) === cleanEmail
+        );
+        if (!existsInServer) {
+          const id = String(raw.id || `staff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+          const newEntry: ServerStaffRecord = {
+            id,
+            name: String(raw.name || cleanEmail.split('@')[0]).trim(),
+            title: String(raw.title || raw.role || 'Advocate').trim(),
+            lskRollNo: String(raw.lskRollNo || ''),
+            avatar: String(raw.avatar || '/avatars/african_lawyer.jpg'),
+            email: cleanEmail,
+            phone: String(raw.phone || '+254 700 000 000'),
+            practiceArea: String(raw.practiceArea || 'Commercial Law'),
+            activeCasesCount: Number(raw.activeCasesCount || 0),
+            billableHoursThisMonth: Number(raw.billableHoursThisMonth || 0),
+            billingRatePerHour: Number(raw.billingRatePerHour || 0),
+            role: String(raw.role || 'Advocate'),
+            status: String(raw.status || 'Active'),
+            joinedDate: String(raw.joinedDate || new Date().toISOString().split('T')[0]),
+            isDeveloper: Boolean(raw.isDeveloper),
+            isSystemAdmin: Boolean(raw.isSystemAdmin),
+            permissions: raw.permissions && typeof raw.permissions === 'object' ? raw.permissions : {},
+            passwordHash:
+              typeof raw.password === 'string' && raw.password.trim().length >= 6
+                ? hashSecret(raw.password.trim())
+                : hashSecret('TemporaryPass2026!'),
+          };
+          roster.push(newEntry);
+          serverStoreUpdated = true;
+        }
+      }
+
+      if (serverStoreUpdated) {
+        saveServerStaffStore(roster);
+      }
+
+      const existingAuthEmails = await listAllSupabaseAuthEmails(supabase);
+
+      let insertedCount = 0;
+      let skippedExistingCount = 0;
+      let failedCount = 0;
+      let authCreatedCount = 0;
+      const missingAuthEmails: string[] = [];
+      const results: Array<{
+        id: string;
+        email: string;
+        name: string;
+        action: string;
+        authStatus: 'existing' | 'provisioned' | 'needs_login_or_password';
+        error?: string;
+      }> = [];
+
+      for (const member of roster) {
+        const cleanEmail = normalizeEmail(member.email);
+        if (!cleanEmail) continue;
+
+        const syncRes = await syncStaffToSupabase(member, { insertOnlyIfMissing: true });
+        if (syncRes.action === 'inserted') insertedCount++;
+        else if (syncRes.action === 'skipped_existing') skippedExistingCount++;
+        else if (!syncRes.synced) failedCount++;
+
+        let authStatus: 'existing' | 'provisioned' | 'needs_login_or_password' = existingAuthEmails.has(cleanEmail)
+          ? 'existing'
+          : 'needs_login_or_password';
+
+        if (authStatus !== 'existing') {
+          const candidatePassword = passwordByEmail.get(cleanEmail);
+          if (candidatePassword) {
+            const ok = await syncSupabaseAuthAccount(cleanEmail, candidatePassword);
+            if (ok) {
+              authStatus = 'provisioned';
+              authCreatedCount++;
+              existingAuthEmails.set(cleanEmail, 'provisioned');
+            } else {
+              missingAuthEmails.push(cleanEmail);
+            }
+          } else {
+            missingAuthEmails.push(cleanEmail);
+          }
+        }
+
+        results.push({
+          id: member.id,
+          email: cleanEmail,
+          name: member.name,
+          action: syncRes.action,
+          authStatus,
+          error: syncRes.error,
+        });
+      }
+
+      return res.json({
+        success: failedCount === 0,
+        totalChecked: results.length,
+        insertedCount,
+        skippedExistingCount,
+        failedCount,
+        authCreatedCount,
+        missingAuthEmails,
+        results,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to sync missing staff.' });
     }
   });
 
@@ -1522,6 +1751,51 @@ export function registerStaffAuthRoutes(app: Express): void {
         );
       }
 
+      let staffSyncSummary: {
+        serverRosterCount: number;
+        supabaseStaffCount: number;
+        missingInSupabase: Array<{ id: string; name: string; email: string; role: string }>;
+        missingAuthEmails: string[];
+      } | null = null;
+
+      if (canManageStaff(caller)) {
+        try {
+          const serverRoster = loadServerStaffStore();
+          const { data: remoteStaffRows } = await supabase
+            .from('staff_users')
+            .select('id, email');
+          const remoteIds = new Set((remoteStaffRows || []).map((r: any) => String(r.id || '').trim()));
+          const remoteEmails = new Set((remoteStaffRows || []).map((r: any) => normalizeEmail(r.email)));
+          const authEmails = await listAllSupabaseAuthEmails(supabase);
+
+          const missingInSupabase = serverRoster
+            .filter(
+              (s) =>
+                !remoteIds.has(String(s.id || '').trim()) &&
+                !remoteEmails.has(normalizeEmail(s.email))
+            )
+            .map((s) => ({
+              id: s.id,
+              name: s.name,
+              email: normalizeEmail(s.email),
+              role: s.role,
+            }));
+
+          const missingAuthEmails = serverRoster
+            .map((s) => normalizeEmail(s.email))
+            .filter((e) => e && !authEmails.has(e));
+
+          staffSyncSummary = {
+            serverRosterCount: serverRoster.length,
+            supabaseStaffCount: Array.isArray(remoteStaffRows) ? remoteStaffRows.length : 0,
+            missingInSupabase,
+            missingAuthEmails,
+          };
+        } catch {
+          staffSyncSummary = null;
+        }
+      }
+
       return res.json({
         success: true,
         authenticated: true,
@@ -1537,6 +1811,7 @@ export function registerStaffAuthRoutes(app: Express): void {
         },
         staffUsersMatched: Boolean(staffRowSummary),
         staffUsersRecord: staffRowSummary,
+        staffSyncSummary,
         tableCounts,
         tableErrors,
       });

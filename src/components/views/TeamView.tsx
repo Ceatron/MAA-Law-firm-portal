@@ -37,6 +37,7 @@ import { Advocate, UserRole, PracticeArea, AdvocatePermissions } from '../../typ
 import {
   loadStaffRoster,
   loadVisibleStaffRoster,
+  mergeRemoteStaffRoster,
   isSysAdminUser,
   addStaffMember,
   updateStaffMember,
@@ -135,6 +136,11 @@ export const TeamView: React.FC<TeamViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [isSyncingMissingStaff, setIsSyncingMissingStaff] = useState<boolean>(false);
+  const [staffSyncNotice, setStaffSyncNotice] = useState<{
+    message: string;
+    missingAuthEmails: string[];
+  } | null>(null);
 
   // Modals state
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -200,14 +206,14 @@ export const TeamView: React.FC<TeamViewProps> = ({
   // Sync with propAdvocates or custom event
   useEffect(() => {
     if (propAdvocates && propAdvocates.length > 0) {
-      setRoster(propAdvocates);
+      setRoster(propAdvocates.filter((a) => !isSysAdminUser(a)));
     }
   }, [propAdvocates]);
 
   useEffect(() => {
     const handleStaffUpdated = (e: CustomEvent<Advocate[]>) => {
       if (e.detail && Array.isArray(e.detail)) {
-        setRoster(e.detail);
+        setRoster(e.detail.filter((a) => !isSysAdminUser(a)));
         if (onUpdateAdvocates) {
           onUpdateAdvocates(e.detail);
         }
@@ -221,7 +227,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
+    setTimeout(() => setToastMessage(null), 4000);
   };
 
   const getActiveBearerToken = async (): Promise<string | null> => {
@@ -243,17 +249,17 @@ export const TeamView: React.FC<TeamViewProps> = ({
     staff: Advocate,
     options?: { password?: string; otp?: string; otpExpiresAt?: string }
   ) => {
-    ChambersCloudService.upsertStaffUser(staff).catch(() => {});
+    let serverSynced = false;
     try {
       const token = await getActiveBearerToken();
-      if (!token) return;
       const { password: _p, activeOtp: _o, ...safeStaff } = staff;
-      await fetch('/api/staff/upsert', {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch('/api/staff/upsert', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        credentials: 'same-origin',
+        headers,
         body: JSON.stringify({
           staff: safeStaff,
           password: options?.password,
@@ -261,8 +267,63 @@ export const TeamView: React.FC<TeamViewProps> = ({
           otpExpiresAt: options?.otpExpiresAt,
         }),
       });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        serverSynced = Boolean(data.supabaseSynced);
+        if (data.supabaseSyncAction === 'error' && data.supabaseSyncError) {
+          showToast(`Saved locally, but Supabase sync reported: ${data.supabaseSyncError}`);
+        }
+      }
     } catch {
-      // Non-blocking sync
+      // Fall back to direct client Supabase upsert below
+    }
+
+    if (!serverSynced) {
+      const cloudRes = await ChambersCloudService.upsertStaffUser(staff).catch(() => ({
+        success: false,
+        error: { message: 'Supabase unavailable' },
+      }));
+      if (!cloudRes.success && cloudRes.error?.message && !cloudRes.error.message.includes('session required')) {
+        showToast(`Saved locally; cloud sync notice: ${cloudRes.error.message}`);
+      }
+    }
+  };
+
+  const handleSyncMissingStaff = async () => {
+    setIsSyncingMissingStaff(true);
+    setStaffSyncNotice(null);
+    try {
+      const localRoster = loadStaffRoster();
+      const res = await ChambersCloudService.syncMissingStaffToServer(localRoster);
+      if (!res.success) {
+        showToast(res.error || 'Failed to sync missing staff to Supabase.');
+        return;
+      }
+
+      const cloudStaff = await ChambersCloudService.fetchStaffUsers();
+      if (Array.isArray(cloudStaff) && cloudStaff.length > 0) {
+        const merged = mergeRemoteStaffRoster(cloudStaff);
+        setRoster(merged.filter((a) => !isSysAdminUser(a)));
+        if (onUpdateAdvocates) onUpdateAdvocates(merged);
+      }
+
+      const missingAuth = Array.isArray(res.missingAuthEmails) ? res.missingAuthEmails : [];
+      const summaryMsg =
+        (res.insertedCount || 0) > 0
+          ? `Synced ${res.insertedCount} missing staff profile(s) to Supabase staff_users (${res.skippedExistingCount || 0} existing preserved).`
+          : `All ${res.skippedExistingCount || 0} staff profile(s) are already in Supabase staff_users.`;
+
+      showToast(summaryMsg);
+      if (missingAuth.length > 0 || (res.insertedCount || 0) > 0) {
+        setStaffSyncNotice({
+          message: summaryMsg,
+          missingAuthEmails: missingAuth,
+        });
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to sync missing staff.');
+    } finally {
+      setIsSyncingMissingStaff(false);
     }
   };
 
@@ -270,10 +331,12 @@ export const TeamView: React.FC<TeamViewProps> = ({
     ChambersCloudService.deleteStaffUser(staffId).catch(() => {});
     try {
       const token = await getActiveBearerToken();
-      if (!token) return;
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
       await fetch(`/api/staff/${encodeURIComponent(staffId)}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'same-origin',
+        headers,
       });
     } catch {
       // Non-blocking sync
@@ -716,7 +779,17 @@ export const TeamView: React.FC<TeamViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center space-x-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleSyncMissingStaff}
+                disabled={isSyncingMissingStaff}
+                className="flex items-center space-x-1.5 rounded-lg border border-[#0070ba]/30 bg-white px-3 py-2 text-xs font-semibold text-[#0070ba] shadow-2xs hover:bg-[#ebf5fc] transition-colors cursor-pointer disabled:opacity-50"
+                title="Safely insert any missing local/server staff profiles into Supabase staff_users without overwriting existing records"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isSyncingMissingStaff ? 'animate-spin' : ''}`} />
+                <span>{isSyncingMissingStaff ? 'Syncing...' : 'Sync Missing Staff'}</span>
+              </button>
               <button
                 type="button"
                 onClick={handleOpenAddModal}
@@ -727,6 +800,27 @@ export const TeamView: React.FC<TeamViewProps> = ({
               </button>
             </div>
           </div>
+
+          {staffSyncNotice && (
+            <div className="mt-3 rounded-lg border border-blue-200 bg-white/90 px-3.5 py-2.5 text-xs text-stone-700 flex items-start justify-between gap-3">
+              <div>
+                <p className="font-semibold text-stone-900">{staffSyncNotice.message}</p>
+                {staffSyncNotice.missingAuthEmails.length > 0 && (
+                  <p className="mt-0.5 text-[11px] text-amber-800">
+                    Supabase Auth accounts not yet provisioned for: <span className="font-mono">{staffSyncNotice.missingAuthEmails.join(', ')}</span>. They will auto-provision on next portal login or when an admin resets/sets their password.
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setStaffSyncNotice(null)}
+                className="text-stone-400 hover:text-stone-700 cursor-pointer shrink-0"
+                title="Dismiss"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div className="rounded-xl border border-stone-200 bg-stone-50 p-4 flex items-center justify-between gap-3 text-xs text-stone-600">

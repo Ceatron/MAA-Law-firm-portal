@@ -19,6 +19,7 @@ import { getSupabaseClient, isSupabaseConfigured, getSupabaseUrl } from '../util
 import { SupabaseMigrationService } from '../services/SupabaseMigrationService';
 import { ChambersCloudService } from '../services/chambersCloudService';
 import { syncAllChambersDataFromCloud } from '../utils/chambersDataStorage';
+import { loadStaffRoster } from '../utils/staffStorage';
 import { Advocate } from '../types';
 import { toast } from '../utils/toast';
 
@@ -220,6 +221,25 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
     }
   };
 
+  const handleSyncMissingStaff = async () => {
+    setIsSyncing(true);
+    try {
+      const res = await ChambersCloudService.syncMissingStaffToServer(loadStaffRoster());
+      if (res.success) {
+        toast.success(
+          `Staff sync complete: ${res.insertedCount || 0} inserted into staff_users, ${res.skippedExistingCount || 0} existing preserved.`
+        );
+        runHealthCheck();
+      } else {
+        toast.error(res.error || 'Failed to sync missing staff to Supabase.');
+      }
+    } catch (err: any) {
+      toast.error(`Staff sync failed: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   const healthyCount = tableHealthList.filter((t) => t.status === 'healthy').length;
   const totalCount = tableHealthList.length;
   const rlsMismatchTables = tableHealthList.filter((t) => t.status === 'warning');
@@ -412,6 +432,45 @@ export const DataHealthCheck: React.FC<DataHealthCheckProps> = ({ currentAdvocat
             </p>
           </div>
         )}
+
+        {serverDiagnostics?.staffSyncSummary &&
+          ((serverDiagnostics.staffSyncSummary.missingInSupabase?.length || 0) > 0 ||
+            (serverDiagnostics.staffSyncSummary.missingAuthEmails?.length || 0) > 0) && (
+            <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs text-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <p className="font-semibold text-slate-900">
+                  Staff Roster vs Supabase Parity ({serverDiagnostics.staffSyncSummary.supabaseStaffCount} in{' '}
+                  <code className="font-mono">staff_users</code> / {serverDiagnostics.staffSyncSummary.serverRosterCount} in server roster)
+                </p>
+                {(serverDiagnostics.staffSyncSummary.missingInSupabase?.length || 0) > 0 && (
+                  <p className="mt-0.5 text-[11px] text-slate-700">
+                    Missing from <code className="font-mono">staff_users</code>:{' '}
+                    <span className="font-mono">
+                      {serverDiagnostics.staffSyncSummary.missingInSupabase.map((s: any) => s.email).join(', ')}
+                    </span>
+                  </p>
+                )}
+                {(serverDiagnostics.staffSyncSummary.missingAuthEmails?.length || 0) > 0 && (
+                  <p className="mt-0.5 text-[11px] text-amber-800">
+                    Pending Supabase Auth account provisioning:{' '}
+                    <span className="font-mono">
+                      {serverDiagnostics.staffSyncSummary.missingAuthEmails.join(', ')}
+                    </span>
+                  </p>
+                )}
+              </div>
+              {(serverDiagnostics.staffSyncSummary.missingInSupabase?.length || 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSyncMissingStaff}
+                  disabled={isSyncing}
+                  className="shrink-0 rounded-lg bg-[#0070ba] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#005a96] transition cursor-pointer disabled:opacity-50"
+                >
+                  {isSyncing ? 'Syncing...' : 'Sync Missing Staff Now'}
+                </button>
+              )}
+            </div>
+          )}
       </div>
 
       {/* Tables Status Grid */}
