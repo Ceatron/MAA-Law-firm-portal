@@ -258,7 +258,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
 
       const res = await fetch('/api/staff/upsert', {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           staff: safeStaff,
@@ -335,7 +335,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
       if (token) headers.Authorization = `Bearer ${token}`;
       await fetch(`/api/staff/${encodeURIComponent(staffId)}`, {
         method: 'DELETE',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers,
       });
     } catch {

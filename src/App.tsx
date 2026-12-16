@@ -355,7 +355,7 @@ export default function App() {
       }
       await fetch('/api/auth/logout', {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         cache: 'no-store',
       }).catch(() => {});
       clearInMemoryAuthToken();
@@ -366,6 +366,84 @@ export default function App() {
       setTimeout(() => {
         explicitLogoutInProgressRef.current = false;
       }, 1000);
+    }
+  };
+
+  const handleReconnectSession = async () => {
+    try {
+      const recon = await ChambersCloudService.reconnectSession();
+      const snapshot = await syncAllChambersDataFromCloud(currentAdvocate);
+      const tableErrors = snapshot.snapshotMeta?.tableErrors || {};
+
+      if (
+        Array.isArray(snapshot.matters) &&
+        (snapshot.matters.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.matters))
+      ) {
+        setMatters(snapshot.matters);
+      }
+      if (
+        Array.isArray(snapshot.clients) &&
+        (snapshot.clients.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.clients))
+      ) {
+        setClients(snapshot.clients);
+      }
+      if (
+        Array.isArray(snapshot.tasks) &&
+        (snapshot.tasks.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.tasks))
+      ) {
+        setTasks(snapshot.tasks);
+      }
+      if (
+        Array.isArray(snapshot.deadlines) &&
+        (snapshot.deadlines.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.deadlines))
+      ) {
+        setDeadlines(snapshot.deadlines);
+      }
+      if (
+        Array.isArray(snapshot.activities) &&
+        (snapshot.activities.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.activities))
+      ) {
+        setActivities(snapshot.activities);
+      }
+      if (
+        Array.isArray(snapshot.notifications) &&
+        (snapshot.notifications.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.notifications))
+      ) {
+        setNotifications(snapshot.notifications);
+      }
+      if (
+        Array.isArray(snapshot.feeNotes) &&
+        (snapshot.feeNotes.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.fee_notes))
+      ) {
+        setFeeNotes(snapshot.feeNotes);
+      }
+
+      if (!snapshot.authRequired && !snapshot.serverUnconfigured) {
+        setCloudSyncIssue(null);
+        toast.success('Server session reconnected and firm records synced.');
+        return;
+      }
+
+      if (snapshot.authRequired) {
+        if (recon.sessionSecretConfigured === false) {
+          toast.warning(
+            'SESSION_SECRET (or SUPABASE_SERVICE_ROLE_KEY) is not set on Vercel, so session tokens cannot verify across serverless invocations.'
+          );
+          return;
+        }
+        toast.warning(
+          'Your browser has no active session token. Please use "Sign out" in the sidebar and sign back in.'
+        );
+      }
+    } catch {
+      toast.error('Unable to reach the server to reconnect your session.');
     }
   };
 
@@ -1176,7 +1254,7 @@ export default function App() {
                 setOpenSettingsSection('data-health');
                 setActiveTab('Settings');
               }}
-              onReconnectSession={cloudSyncIssue?.authRequired ? handleLogout : undefined}
+              onReconnectSession={cloudSyncIssue?.authRequired ? handleReconnectSession : undefined}
             />
           )}
 
@@ -1198,7 +1276,7 @@ export default function App() {
                 setOpenSettingsSection('data-health');
                 setActiveTab('Settings');
               }}
-              onReconnectSession={cloudSyncIssue?.authRequired ? handleLogout : undefined}
+              onReconnectSession={cloudSyncIssue?.authRequired ? handleReconnectSession : undefined}
             />
           )}
 

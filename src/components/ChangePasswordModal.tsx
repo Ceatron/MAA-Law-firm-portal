@@ -158,6 +158,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         if (token) {
           await fetch('/api/auth/change-password', {
             method: 'POST',
+            credentials: 'include',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${token}`,

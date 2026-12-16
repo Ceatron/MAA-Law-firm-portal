@@ -440,24 +440,7 @@ function getCookieSecurityContext(req: Request): { isHttps: boolean; isCrossSite
   const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
   const isHttps = Boolean(req.secure || forwardedProto.includes('https') || process.env.VERCEL);
   const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
-  const originHeader = String(req.headers.origin || '').toLowerCase();
-  const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-
-  let originMismatch = false;
-  if (originHeader && requestHost) {
-    try {
-      originMismatch = new URL(originHeader).host.toLowerCase() !== requestHost;
-    } catch {
-      originMismatch = false;
-    }
-  }
-
-  const isCrossSiteContext =
-    secFetchSite === 'cross-site' || secFetchDest === 'iframe' || originMismatch;
+  const isCrossSiteContext = secFetchSite === 'cross-site';
 
   return { isHttps, isCrossSiteContext };
 }

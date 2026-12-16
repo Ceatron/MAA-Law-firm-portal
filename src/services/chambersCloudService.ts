@@ -863,7 +863,7 @@ export class ChambersCloudService {
         headers.Authorization = `Bearer ${authToken}`;
       }
       const res = await fetch('/api/auth/session', {
-        credentials: 'same-origin',
+        credentials: 'include',
         cache: 'no-store',
         headers,
       });
@@ -883,22 +883,111 @@ export class ChambersCloudService {
     }
   }
 
-  private static async getBestAuthToken(): Promise<string | null> {
+  static async reconnectSession(): Promise<{
+    reconnected: boolean;
+    authenticated: boolean;
+    sessionSecretConfigured?: boolean;
+    supabaseConfigured?: boolean;
+  }> {
+    this.resetServerApiCooldown();
     const memoryToken = getInMemoryAuthToken();
-    if (memoryToken) return memoryToken;
 
-    let supabaseAccessToken: string | null = null;
+    let sbAccessToken: string | null = null;
     const supabase = getSupabaseClient();
     if (supabase) {
       try {
         const { data } = await supabase.auth.getSession();
-        if (data?.session?.access_token) {
-          supabaseAccessToken = data.session.access_token;
-        }
+        sbAccessToken = data?.session?.access_token || null;
       } catch {
-        // Ignore session retrieval errors
+        sbAccessToken = null;
       }
     }
+
+    const firstAttempt = await this.establishServerSession(memoryToken || sbAccessToken);
+    if (firstAttempt?.authenticated) {
+      return {
+        reconnected: true,
+        authenticated: true,
+        sessionSecretConfigured: firstAttempt.sessionSecretConfigured,
+        supabaseConfigured: firstAttempt.supabaseConfigured,
+      };
+    }
+
+    if (sbAccessToken && sbAccessToken !== memoryToken) {
+      const jwtAttempt = await this.establishServerSession(sbAccessToken);
+      if (jwtAttempt?.authenticated) {
+        return {
+          reconnected: true,
+          authenticated: true,
+          sessionSecretConfigured: jwtAttempt.sessionSecretConfigured,
+          supabaseConfigured: jwtAttempt.supabaseConfigured,
+        };
+      }
+      return {
+        reconnected: false,
+        authenticated: false,
+        sessionSecretConfigured: jwtAttempt?.sessionSecretConfigured,
+        supabaseConfigured: jwtAttempt?.supabaseConfigured,
+      };
+    }
+
+    return {
+      reconnected: false,
+      authenticated: false,
+      sessionSecretConfigured: firstAttempt?.sessionSecretConfigured,
+      supabaseConfigured: firstAttempt?.supabaseConfigured,
+    };
+  }
+
+  private static async getSupabaseAccessToken(): Promise<string | null> {
+    const supabase = getSupabaseClient();
+    if (!supabase) return null;
+    try {
+      const { data } = await supabase.auth.getSession();
+      return data?.session?.access_token || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static async fetchServerProtected(url: string, init?: RequestInit): Promise<Response> {
+    const token = await this.getBestAuthToken();
+    const baseHeaders = new Headers(init?.headers || {});
+    if (token && !baseHeaders.has('Authorization')) {
+      baseHeaders.set('Authorization', `Bearer ${token}`);
+    }
+
+    let res = await fetch(url, {
+      ...init,
+      credentials: 'include',
+      cache: 'no-store',
+      headers: baseHeaders,
+    });
+
+    if (res.status === 401) {
+      const sbAccessToken = await this.getSupabaseAccessToken();
+      if (sbAccessToken && sbAccessToken !== token) {
+        await this.establishServerSession(sbAccessToken);
+        const retryToken = getInMemoryAuthToken() || sbAccessToken;
+        const retryHeaders = new Headers(init?.headers || {});
+        retryHeaders.set('Authorization', `Bearer ${retryToken}`);
+        res = await fetch(url, {
+          ...init,
+          credentials: 'include',
+          cache: 'no-store',
+          headers: retryHeaders,
+        });
+      }
+    }
+
+    return res;
+  }
+
+  private static async getBestAuthToken(): Promise<string | null> {
+    const memoryToken = getInMemoryAuthToken();
+    if (memoryToken) return memoryToken;
+
+    const supabaseAccessToken = await this.getSupabaseAccessToken();
 
     // Attempt once per boot/refresh to warm the in-memory HMAC token from HTTP-only cookie or Supabase JWT
     if (!this.isServerApiCoolingDown()) {
@@ -910,7 +999,7 @@ export class ChambersCloudService {
               headers.Authorization = `Bearer ${supabaseAccessToken}`;
             }
             const res = await fetch('/api/auth/session', {
-              credentials: 'same-origin',
+              credentials: 'include',
               cache: 'no-store',
               headers,
             });
@@ -995,15 +1084,8 @@ export class ChambersCloudService {
 
   private static async fetchMattersFromServer(): Promise<LegalMatter[] | null> {
     if (this.isServerApiCoolingDown()) return null;
-    const token = await this.getBestAuthToken();
     try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-
-      const res = await fetch('/api/chambers/matters', {
-        credentials: 'same-origin',
-        headers,
-      });
+      const res = await this.fetchServerProtected('/api/chambers/matters');
       if (res.status === 404) {
         this.markServerApiUnavailable();
         return null;
@@ -1022,15 +1104,8 @@ export class ChambersCloudService {
 
   private static async fetchFeeNotesFromServer(): Promise<FeeNote[] | null> {
     if (this.isServerApiCoolingDown()) return null;
-    const token = await this.getBestAuthToken();
     try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-
-      const res = await fetch('/api/chambers/fee-notes', {
-        credentials: 'same-origin',
-        headers,
-      });
+      const res = await this.fetchServerProtected('/api/chambers/fee-notes');
       if (res.status === 404) {
         this.markServerApiUnavailable();
         return null;
@@ -1049,15 +1124,8 @@ export class ChambersCloudService {
 
   private static async fetchPaymentsFromServer(): Promise<PaymentRecord[] | null> {
     if (this.isServerApiCoolingDown()) return null;
-    const token = await this.getBestAuthToken();
     try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-
-      const res = await fetch('/api/chambers/payments', {
-        credentials: 'same-origin',
-        headers,
-      });
+      const res = await this.fetchServerProtected('/api/chambers/payments');
       if (res.status === 404) {
         this.markServerApiUnavailable();
         return null;
@@ -1076,15 +1144,8 @@ export class ChambersCloudService {
 
   private static async fetchQuotesFromServer(): Promise<Quotation[] | null> {
     if (this.isServerApiCoolingDown()) return null;
-    const token = await this.getBestAuthToken();
     try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-
-      const res = await fetch('/api/chambers/quotes', {
-        credentials: 'same-origin',
-        headers,
-      });
+      const res = await this.fetchServerProtected('/api/chambers/quotes');
       if (res.status === 404) {
         this.markServerApiUnavailable();
         return null;
@@ -1103,14 +1164,8 @@ export class ChambersCloudService {
 
   static async fetchServerDiagnostics(): Promise<any | null> {
     if (this.isServerApiCoolingDown()) return null;
-    const token = await this.getBestAuthToken();
     try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch('/api/chambers/diagnostics', {
-        credentials: 'same-origin',
-        headers,
-      });
+      const res = await this.fetchServerProtected('/api/chambers/diagnostics');
       if (res.status === 404) {
         this.markServerApiUnavailable();
         return null;
@@ -1156,15 +1211,8 @@ export class ChambersCloudService {
     serverUnconfigured?: boolean;
   } | null> {
     if (this.isServerApiCoolingDown()) return null;
-    const token = await this.getBestAuthToken();
     try {
-      const headers: Record<string, string> = {};
-      if (token) headers.Authorization = `Bearer ${token}`;
-
-      const res = await fetch('/api/chambers/workspace-snapshot', {
-        credentials: 'same-origin',
-        headers,
-      });
+      const res = await this.fetchServerProtected('/api/chambers/workspace-snapshot');
       if (res.status === 404) {
         this.markServerApiUnavailable();
         return null;
@@ -1626,13 +1674,9 @@ export class ChambersCloudService {
 
     if (!this.isServerApiCoolingDown()) {
       try {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
-
-        const res = await fetch('/api/chambers/matters/upsert', {
+        const res = await this.fetchServerProtected('/api/chambers/matters/upsert', {
           method: 'POST',
-          credentials: 'same-origin',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ payload }),
         });
         if (res.status === 404) {
@@ -1663,7 +1707,6 @@ export class ChambersCloudService {
 
   static async deleteMatter(matterId: string): Promise<CloudOperationResult> {
     const supabase = getSupabaseClient();
-    const token = await this.getBestAuthToken();
     let lastSupabaseError: CloudOperationResult['error'] | undefined;
 
     if (supabase && isSupabaseConfigured() && (await this.hasSupabaseSession(supabase))) {
@@ -1682,13 +1725,8 @@ export class ChambersCloudService {
 
     if (!this.isServerApiCoolingDown()) {
       try {
-        const headers: Record<string, string> = {};
-        if (token) headers.Authorization = `Bearer ${token}`;
-
-        const res = await fetch(`/api/chambers/matters/${encodeURIComponent(matterId)}`, {
+        const res = await this.fetchServerProtected(`/api/chambers/matters/${encodeURIComponent(matterId)}`, {
           method: 'DELETE',
-          credentials: 'same-origin',
-          headers,
         });
         if (res.status === 404) {
           this.markServerApiUnavailable();
@@ -3619,7 +3657,7 @@ export class ChambersCloudService {
       if (token) headers.Authorization = `Bearer ${token}`;
       const res = await fetch('/api/staff/sync-missing', {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ staffList }),
       });

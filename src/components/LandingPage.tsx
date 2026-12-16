@@ -228,16 +228,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       const supabase = getSupabaseClient();
       let authSuccessful = false;
       let hasServerToken = false;
+      let serverReachable = true;
+      let serverAuthError: string | null = null;
       let serverConfirmedWrongPassword = false;
       let serverAuthSyncedSupabase = false;
       let authUserEmail = targetEmail;
       let serverVerifiedAdvocate: Advocate | undefined;
 
-      // 1. Try server-verified authentication first (scrypt-hashed persistence across devices)
+      // 1. Try server-verified authentication first (scrypt-hashed persistence + HttpOnly cookie)
       try {
         const loginRes = await fetch('/api/auth/login', {
           method: 'POST',
-          credentials: 'same-origin',
+          credentials: 'include',
           cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -245,18 +247,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
             password: trimmedPassword,
           }),
         });
-        if (loginRes.ok) {
+        if (loginRes.status === 404) {
+          serverReachable = false;
+        } else if (loginRes.ok) {
           const loginData = await loginRes.json();
-          if (loginData?.success && loginData?.advocate) {
+          if (loginData?.success && loginData?.advocate && loginData?.token) {
             ChambersCloudService.resetServerApiCooldown();
-            if (loginData.token) {
-              setInMemoryAuthToken(loginData.token);
-              hasServerToken = true;
-            }
+            setInMemoryAuthToken(loginData.token);
+            hasServerToken = true;
             serverVerifiedAdvocate = loginData.advocate as Advocate;
             serverAuthSyncedSupabase = Boolean(loginData.supabaseAuthSynced);
             authUserEmail = normalizeEmailValue(loginData.advocate.email || targetEmail);
             authSuccessful = true;
+          } else {
+            serverAuthError = loginData?.error || 'Server login did not issue a session token.';
           }
         } else if (loginRes.status === 403) {
           const errData = await loginRes.json().catch(() => null);
@@ -267,15 +271,19 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           return;
         } else if (loginRes.status === 401) {
           const errData = await loginRes.json().catch(() => null);
+          serverAuthError = errData?.error || null;
           if (errData?.code === 'INVALID_PASSWORD') {
             serverConfirmedWrongPassword = true;
           }
+        } else {
+          const errData = await loginRes.json().catch(() => null);
+          serverAuthError = errData?.error || `Authentication endpoint returned HTTP ${loginRes.status}.`;
         }
       } catch {
-        // Server endpoint unreachable; continue with Supabase / roster checks
+        serverReachable = false;
       }
 
-      // 2. Supabase Auth (establish JWT session cleanly without firing doomed 400s)
+      // 2. Supabase Auth (establish JWT session & exchange at /api/auth/session if needed)
       if (supabase) {
         let hasActiveSupabaseSession = false;
         let existingSupabaseAccessToken: string | null = null;
@@ -310,12 +318,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
 
         // Attempt Supabase password sign-in whenever:
         // - not already authenticated for this user in Supabase, AND
-        // - server confirmed login OR server didn't reject password (and caller has a valid email or matched staff record)
+        // - caller has a valid email or matched staff record (so a Supabase Auth password can override a stale seed hash)
         const shouldAttemptSupabasePassword =
           !hasActiveSupabaseSession &&
           (serverAuthSyncedSupabase ||
             authSuccessful ||
-            (!serverConfirmedWrongPassword && (Boolean(matched) || identifier.includes('@'))));
+            Boolean(matched) ||
+            identifier.includes('@'));
 
         if (shouldAttemptSupabasePassword) {
           let signInData: any = null;
@@ -333,12 +342,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
 
           if (!signInError && signInData?.user) {
             authSuccessful = true;
+            serverConfirmedWrongPassword = false;
             authUserEmail = normalizeEmailValue(signInData.user.email || authUserEmail);
             const sbAccessToken = signInData?.session?.access_token || null;
             if (!hasServerToken && sbAccessToken) {
               setInMemoryAuthToken(sbAccessToken);
               const established = await ChambersCloudService.establishServerSession(sbAccessToken);
-              if (established?.authenticated) {
+              if (established?.authenticated && established?.token) {
                 hasServerToken = true;
                 if (!serverVerifiedAdvocate && established.advocate) {
                   serverVerifiedAdvocate = established.advocate as Advocate;
@@ -346,8 +356,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
               }
             }
           } else if (!authSuccessful) {
-            if (matched && rosterCheck.valid) {
-              // Best-effort initial provisioning in Supabase Auth only when server auth didn't already handle it
+            if (!serverReachable && matched && rosterCheck.valid) {
+              authSuccessful = true;
+            } else if (matched && rosterCheck.valid && !serverConfirmedWrongPassword) {
               try {
                 const { data: signUpData } = await supabase.auth.signUp({
                   email: authUserEmail,
@@ -357,16 +368,22 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                 if (!hasServerToken && signUpToken) {
                   setInMemoryAuthToken(signUpToken);
                   const established = await ChambersCloudService.establishServerSession(signUpToken);
-                  if (established?.authenticated) {
+                  if (established?.authenticated && established?.token) {
                     hasServerToken = true;
+                    authSuccessful = true;
                   }
                 }
               } catch {
-                // Ignore Supabase Auth email/confirmation restrictions for verified firm staff
+                // Ignore Supabase Auth email/confirmation restrictions
               }
-              authSuccessful = true;
+              if (!serverReachable) {
+                authSuccessful = true;
+              }
             } else if (matched) {
-              reportAuthFailure('Incorrect password. Please verify your password or click "Forgot password?".', matched);
+              reportAuthFailure(
+                serverAuthError || 'Incorrect password. Please verify your password or click "Forgot password?".',
+                matched
+              );
               return;
             } else {
               const rawMsg = (signInError?.message || '').toLowerCase();
@@ -384,7 +401,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                 );
                 return;
               }
-              reportAuthFailure(signInError?.message || 'Unable to sign in. Please verify your email and password.', matched);
+              reportAuthFailure(signInError?.message || serverAuthError || 'Unable to sign in. Please verify your email and password.', matched);
               return;
             }
           }
@@ -392,18 +409,22 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           if (hasActiveSupabaseSession && !hasServerToken && existingSupabaseAccessToken) {
             setInMemoryAuthToken(existingSupabaseAccessToken);
             const established = await ChambersCloudService.establishServerSession(existingSupabaseAccessToken);
-            if (established?.authenticated) {
+            if (established?.authenticated && established?.token) {
               hasServerToken = true;
+              authSuccessful = true;
               if (!serverVerifiedAdvocate && established.advocate) {
                 serverVerifiedAdvocate = established.advocate as Advocate;
               }
             }
           }
           if (!authSuccessful) {
-            if (matched && rosterCheck.valid && !serverConfirmedWrongPassword) {
+            if (!serverReachable && matched && rosterCheck.valid && !serverConfirmedWrongPassword) {
               authSuccessful = true;
             } else if (matched) {
-              reportAuthFailure('Incorrect password. Please verify your password or click "Forgot password?".', matched);
+              reportAuthFailure(
+                serverAuthError || 'Incorrect password. Please verify your password or click "Forgot password?".',
+                matched
+              );
               return;
             } else {
               reportAuthFailure(
@@ -415,16 +436,19 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           }
         }
       } else if (!authSuccessful) {
-        // Local roster verification fallback when Supabase is not configured
+        // Local roster verification fallback only when server endpoint is offline/unavailable
         const rosterCheck = verifyStaffPasswordOrOtp(matched, trimmedPassword);
-        if (matched && rosterCheck.valid && !serverConfirmedWrongPassword) {
+        if (!serverReachable && matched && rosterCheck.valid && !serverConfirmedWrongPassword) {
           authSuccessful = true;
         } else if (matched) {
-          reportAuthFailure('Incorrect password. Please verify your password or click "Forgot password?".', matched);
+          reportAuthFailure(
+            serverAuthError || 'Incorrect password. Please verify your password or click "Forgot password?".',
+            matched
+          );
           return;
         } else {
           reportAuthFailure(
-            `No staff account found for "${identifier}". Please check your work email or contact your administrator.`,
+            serverAuthError || `No staff account found for "${identifier}". Please check your work email or contact your administrator.`,
             matched
           );
           return;
@@ -432,9 +456,24 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       }
 
       if (authSuccessful) {
-        if (!hasServerToken && getInMemoryAuthToken()) {
-          await ChambersCloudService.establishServerSession(getInMemoryAuthToken());
+        if (serverReachable && !hasServerToken) {
+          const established = await ChambersCloudService.establishServerSession(getInMemoryAuthToken());
+          if (established?.authenticated && established?.token) {
+            hasServerToken = true;
+            if (!serverVerifiedAdvocate && established.advocate) {
+              serverVerifiedAdvocate = established.advocate as Advocate;
+            }
+          }
         }
+
+        if (serverReachable && !hasServerToken) {
+          reportAuthFailure(
+            serverAuthError || 'Authentication succeeded locally, but the server did not issue a valid session token. Please try again or contact your administrator.',
+            matched
+          );
+          return;
+        }
+
         ChambersCloudService.resetServerApiCooldown();
 
         let finalAdvocate = serverVerifiedAdvocate || matched;
