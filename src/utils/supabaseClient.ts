@@ -144,7 +144,8 @@ export const hydrateRuntimeSupabaseConfig = async (): Promise<void> => {
         (window as any).__CHAMBERS_PUBLIC_CONFIG__ = merged;
         SUPABASE_URL = getSupabaseUrl();
         SUPABASE_ANON_KEY = getSupabaseAnonKey();
-        if (merged.supabaseUrl && merged.supabaseAnonKey) {
+        const nextSig = `${merged.supabaseUrl}|${merged.supabaseAnonKey}`;
+        if (merged.supabaseUrl && merged.supabaseAnonKey && nextSig !== clientConfigSignature) {
           clientInstance = null;
           clientConfigSignature = '';
         }

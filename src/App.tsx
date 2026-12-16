@@ -89,6 +89,7 @@ export default function App() {
     const session = getStoredAuthSession();
     return Boolean(session?.isAuthenticated);
   });
+  const [pendingRecovery, setPendingRecovery] = useState<{ email: string; accessToken: string } | null>(null);
   const justLoggedInAtRef = useRef<number>(0);
   const explicitLogoutInProgressRef = useRef<boolean>(false);
 
@@ -195,9 +196,20 @@ export default function App() {
 
     let mounted = true;
 
+    const isRecoveryHash = () =>
+      typeof window !== 'undefined' &&
+      (window.location.hash.includes('type=recovery') || window.location.search.includes('type=recovery'));
+
     const completeSupabaseAutoAuth = async (email: string, accessToken?: string | null, fromSignInEvent = false) => {
       if (!mounted) return;
       if (fromSignInEvent && (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__) {
+        return;
+      }
+      if (isRecoveryHash()) {
+        if (accessToken) {
+          setPendingRecovery({ email, accessToken });
+          setIsAuthenticated(false);
+        }
         return;
       }
 
@@ -235,6 +247,11 @@ export default function App() {
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user?.email) {
+        if (isRecoveryHash() && session.access_token) {
+          setPendingRecovery({ email: session.user.email, accessToken: session.access_token });
+          setIsAuthenticated(false);
+          return;
+        }
         void completeSupabaseAutoAuth(session.user.email, session.access_token, false);
       }
     });
@@ -242,6 +259,12 @@ export default function App() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (event === 'PASSWORD_RECOVERY' && session?.user?.email && session?.access_token) {
+        clearInMemoryAuthToken();
+        setPendingRecovery({ email: session.user.email, accessToken: session.access_token });
+        setIsAuthenticated(false);
+        return;
+      }
       if (event === 'SIGNED_IN' && session?.user?.email) {
         await completeSupabaseAutoAuth(session.user.email, session.access_token, true);
       } else if (event === 'SIGNED_OUT') {
@@ -372,6 +395,7 @@ export default function App() {
       toast.error('Login did not establish an active server session token. Please sign in again.');
       return;
     }
+    setPendingRecovery(null);
     justLoggedInAtRef.current = Date.now();
     ChambersCloudService.resetServerApiCooldown();
     setCurrentAdvocate(advocate);
@@ -1236,8 +1260,61 @@ export default function App() {
   }).length;
   const unreadNotifCount = notifications.filter((n) => !n.read).length;
 
+  const renderToastContainer = () => (
+    <div className="fixed top-5 right-5 z-[9999] flex flex-col gap-2 pointer-events-none max-w-sm w-full">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          className={`pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl border shadow-xl backdrop-blur-md transition-all duration-200 animate-in slide-in-from-top-2 ${
+            t.type === 'error'
+              ? 'bg-rose-950/95 border-rose-500/40 text-rose-100 shadow-rose-950/40'
+              : t.type === 'warning'
+              ? 'bg-amber-950/95 border-amber-500/40 text-amber-100 shadow-amber-950/40'
+              : t.type === 'info'
+              ? 'bg-sky-950/95 border-sky-500/40 text-sky-100 shadow-sky-950/40'
+              : 'bg-emerald-950/95 border-emerald-500/40 text-emerald-100 shadow-emerald-950/40'
+          }`}
+          role="alert"
+        >
+          <div className="shrink-0 mt-0.5">
+            {t.type === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-rose-400" />
+            ) : t.type === 'warning' ? (
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
+            ) : t.type === 'info' ? (
+              <Info className="w-4 h-4 text-sky-400" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            )}
+          </div>
+          <div className="flex-1 text-xs leading-relaxed font-medium">
+            {t.message}
+          </div>
+          <button
+            type="button"
+            onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+            className="shrink-0 p-1 rounded-md text-white/50 hover:text-white hover:bg-white/10 transition cursor-pointer"
+            aria-label="Dismiss toast"
+          >
+            <CloseIcon className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+
   if (!isAuthenticated) {
-    return <LandingPage onLogin={handleLogin} advocates={advocates} />;
+    return (
+      <>
+        <LandingPage
+          onLogin={handleLogin}
+          advocates={advocates}
+          recoverySession={pendingRecovery}
+          onRecoveryCleared={() => setPendingRecovery(null)}
+        />
+        {renderToastContainer()}
+      </>
+    );
   }
 
   return (
@@ -1523,46 +1600,7 @@ export default function App() {
       )}
 
       {/* Toast Notification Container */}
-      <div className="fixed top-5 right-5 z-[9999] flex flex-col gap-2 pointer-events-none max-w-sm w-full">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            className={`pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl border shadow-xl backdrop-blur-md transition-all duration-200 animate-in slide-in-from-top-2 ${
-              t.type === 'error'
-                ? 'bg-rose-950/95 border-rose-500/40 text-rose-100 shadow-rose-950/40'
-                : t.type === 'warning'
-                ? 'bg-amber-950/95 border-amber-500/40 text-amber-100 shadow-amber-950/40'
-                : t.type === 'info'
-                ? 'bg-sky-950/95 border-sky-500/40 text-sky-100 shadow-sky-950/40'
-                : 'bg-emerald-950/95 border-emerald-500/40 text-emerald-100 shadow-emerald-950/40'
-            }`}
-            role="alert"
-          >
-            <div className="shrink-0 mt-0.5">
-              {t.type === 'error' ? (
-                <AlertCircle className="w-4 h-4 text-rose-400" />
-              ) : t.type === 'warning' ? (
-                <AlertTriangle className="w-4 h-4 text-amber-400" />
-              ) : t.type === 'info' ? (
-                <Info className="w-4 h-4 text-sky-400" />
-              ) : (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-              )}
-            </div>
-            <div className="flex-1 text-xs leading-relaxed font-medium">
-              {t.message}
-            </div>
-            <button
-              type="button"
-              onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
-              className="shrink-0 p-1 rounded-md text-white/50 hover:text-white hover:bg-white/10 transition cursor-pointer"
-              aria-label="Dismiss toast"
-            >
-              <CloseIcon className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        ))}
-      </div>
+      {renderToastContainer()}
 
       {/* Admin-Only Data Backup Modal */}
       <AdminBackupModal

@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import type { Express, Request, Response, NextFunction } from 'express';
 import { getPublicAuthSupabase, getServerAuthVerificationClient, getServerSupabase } from './supabaseServer.js';
+import { buildFirmBrandedHtml, isEmailSendingEnabled, sendEmail } from './emailService.js';
 
 const REPO_DATA_DIR = path.join(process.cwd(), 'data');
 const DATA_DIR = process.env.VERCEL ? path.join(os.tmpdir(), 'chambers_data') : REPO_DATA_DIR;
@@ -387,6 +388,49 @@ function signSessionToken(staff: ServerStaffRecord): string {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
   const sig = crypto.createHmac('sha256', getSigningSecret()).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
+}
+
+interface ResetChallengePayload {
+  kind: 'password_reset_otp';
+  email: string;
+  codeHash: string;
+  exp: number;
+}
+
+function signResetChallenge(email: string, codeHash: string): string {
+  const payload: ResetChallengePayload = {
+    kind: 'password_reset_otp',
+    email: normalizeEmail(email),
+    codeHash,
+    exp: Date.now() + 15 * 60 * 1000,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getSigningSecret()).update(`reset:${encoded}`).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyResetChallenge(token: string): ResetChallengePayload | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, sig] = parts;
+    const expectedSig = crypto.createHmac('sha256', getSigningSecret()).update(`reset:${encoded}`).digest('base64url');
+    const sigBuf = Buffer.from(sig, 'utf-8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf-8');
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as ResetChallengePayload;
+    if (payload.kind !== 'password_reset_otp' || !payload.email || !payload.codeHash || !payload.exp) {
+      return null;
+    }
+    if (payload.exp < Date.now()) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 function verifySessionTokenDetailed(token: string): {
@@ -1649,6 +1693,217 @@ export function registerStaffAuthRoutes(app: Express): void {
       return res.json({ success: true });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'Failed to update password.' });
+    }
+  });
+
+  // Request a server-dispatched 6-digit password reset code via transactional email (Resend / SMTP)
+  app.post('/api/auth/request-reset', async (req: Request, res: Response) => {
+    noStoreAuthHeaders(res);
+    try {
+      const { email } = req.body || {};
+      const cleanEmail = typeof email === 'string' ? normalizeEmail(email) : '';
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ success: false, error: 'Please enter a valid work email address.' });
+      }
+
+      const roster = loadServerStaffStore();
+      let matched = findServerStaffByIdentifier(roster, cleanEmail);
+      const supabase = getServerSupabase();
+      if (!matched && supabase) {
+        try {
+          const { data: staffRows } = await supabase
+            .from('staff_users')
+            .select('*')
+            .ilike('email', cleanEmail)
+            .limit(1);
+          if (Array.isArray(staffRows) && staffRows.length > 0) {
+            matched = mapSupabaseStaffRow(staffRows[0]);
+            roster.push(matched);
+            saveServerStaffStore(roster);
+          }
+        } catch {
+          // Ignore lookup miss
+        }
+      }
+
+      if (!matched) {
+        return res.status(404).json({
+          success: false,
+          code: 'STAFF_NOT_FOUND',
+          error: `No active staff account registered for "${cleanEmail}".`,
+        });
+      }
+
+      if (!isEmailSendingEnabled()) {
+        return res.status(503).json({
+          success: false,
+          emailConfigured: false,
+          code: 'EMAIL_SERVICE_UNCONFIGURED',
+          error: 'Transactional email gateway is not configured on this server.',
+        });
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 999999));
+      const resetChallenge = signResetChallenge(matched.email, hashSecret(otpCode));
+
+      const bodyText = `Dear ${matched.name},\n\nWe received a request to reset your Muthoni Ahago Advocates portal password.\n\nYour 6-digit verification code is: ${otpCode}\n\nThis code expires in 15 minutes. Enter this code along with your new custom password on the portal screen to sign in.\n\nIf you did not request this reset, please notify the System Administrator immediately.\n\nMuthoni Ahago Advocates`;
+      const html = buildFirmBrandedHtml({
+        headline: 'Password Reset Verification Code',
+        subheadline: 'Muthoni & Ahago Advocates Chambers Portal',
+        salutation: `Dear ${matched.name},`,
+        leadParagraph:
+          'We received a request to reset your portal password. Enter the 6-digit verification code below together with your new custom password to sign in.',
+        detailsTable: [
+          { label: 'Work Email', value: matched.email },
+          { label: 'Verification Code', value: otpCode, isCode: true },
+          { label: 'Validity', value: '15 minutes' },
+        ],
+        notes: 'If you did not request this password reset, please notify the System Administrator immediately.',
+      });
+
+      const emailRes = await sendEmail({
+        to: matched.email,
+        toName: matched.name,
+        subject: 'Password Reset Verification Code — Muthoni Ahago Advocates',
+        text: bodyText,
+        html,
+        type: 'password_reset_otp',
+      });
+
+      if (!emailRes.success) {
+        return res.status(502).json({
+          success: false,
+          emailConfigured: true,
+          code: 'EMAIL_DELIVERY_FAILED',
+          error: emailRes.error || 'Could not deliver the verification code email.',
+        });
+      }
+
+      return res.json({
+        success: true,
+        emailConfigured: true,
+        recipientEmail: matched.email,
+        resetChallenge,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to initiate password reset.' });
+    }
+  });
+
+  // Complete password reset using either a verified Supabase recovery JWT (Bearer) OR a signed email OTP challenge
+  app.post('/api/auth/complete-reset', async (req: Request, res: Response) => {
+    noStoreAuthHeaders(res);
+    try {
+      if (!isSameOriginAllowed(req)) {
+        return res.status(403).json({ success: false, error: 'Cross-origin request rejected.' });
+      }
+
+      const { email, code, newPassword, resetChallenge } = req.body || {};
+      const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
+      if (cleanNewPassword.length < 6) {
+        return res.status(400).json({ success: false, error: 'Password must be at least 6 characters in length.' });
+      }
+
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+      const rawBearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      let verifiedEmail = '';
+
+      if (rawBearer && rawBearer !== 'null' && rawBearer !== 'undefined') {
+        const authVerifier = getServerSupabase() || getServerAuthVerificationClient();
+        if (!authVerifier) {
+          return res.status(503).json({
+            success: false,
+            code: 'SUPABASE_CLIENT_UNCONFIGURED',
+            error: 'Server cannot verify recovery token because Supabase env vars are missing.',
+          });
+        }
+        const { data, error } = await authVerifier.auth.getUser(rawBearer);
+        if (error || !data?.user?.email) {
+          return res.status(401).json({
+            success: false,
+            code: 'INVALID_RECOVERY_TOKEN',
+            error: error?.message || 'Recovery session expired or invalid. Request a new password reset link.',
+          });
+        }
+        verifiedEmail = normalizeEmail(data.user.email);
+      } else {
+        const cleanEmail = typeof email === 'string' ? normalizeEmail(email) : '';
+        const cleanCode = typeof code === 'string' ? code.trim() : '';
+        const challengeToken = typeof resetChallenge === 'string' ? resetChallenge.trim() : '';
+        if (!cleanEmail || !cleanCode || !challengeToken) {
+          return res.status(400).json({
+            success: false,
+            error: 'Email, 6-digit verification code, and reset challenge are required.',
+          });
+        }
+        const verifiedChallenge = verifyResetChallenge(challengeToken);
+        if (!verifiedChallenge || normalizeEmail(verifiedChallenge.email) !== cleanEmail) {
+          return res.status(401).json({
+            success: false,
+            code: 'INVALID_RESET_CHALLENGE',
+            error: 'Verification challenge expired or invalid. Please request a new reset code.',
+          });
+        }
+        if (!verifySecretHash(cleanCode, verifiedChallenge.codeHash)) {
+          return res.status(401).json({
+            success: false,
+            code: 'INVALID_OTP_CODE',
+            error: 'Incorrect verification code. Please check your email and try again.',
+          });
+        }
+        verifiedEmail = cleanEmail;
+      }
+
+      const roster = loadServerStaffStore();
+      let target = findServerStaffByIdentifier(roster, verifiedEmail);
+      const supabase = getServerSupabase();
+      if (!target && supabase) {
+        try {
+          const { data: staffRows } = await supabase
+            .from('staff_users')
+            .select('*')
+            .ilike('email', verifiedEmail)
+            .limit(1);
+          if (Array.isArray(staffRows) && staffRows.length > 0) {
+            target = mapSupabaseStaffRow(staffRows[0]);
+            roster.push(target);
+          }
+        } catch {
+          // Ignore lookup miss
+        }
+      }
+
+      if (!target) {
+        return res.status(404).json({
+          success: false,
+          code: 'STAFF_NOT_FOUND',
+          error: `No active staff profile found for "${verifiedEmail}".`,
+        });
+      }
+
+      target.passwordHash = hashSecret(cleanNewPassword);
+      target.activeOtp = undefined;
+      saveServerStaffStore(roster);
+
+      const supabaseAuthSynced = supabase ? await syncSupabaseAuthAccount(target.email, cleanNewPassword) : false;
+      const token = signSessionToken(target);
+      setSessionCookie(res, req, token);
+
+      void recordServerLoginAudit({
+        req,
+        identifier: target.email,
+        staff: target,
+        status: 'SUCCESS',
+      });
+
+      return res.json({
+        success: true,
+        token,
+        supabaseAuthSynced,
+        advocate: sanitizeStaffProfile(target),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to complete password reset.' });
     }
   });
 

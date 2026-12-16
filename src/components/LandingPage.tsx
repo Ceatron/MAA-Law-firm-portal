@@ -30,7 +30,6 @@ import {
   PasswordResetEmailPayload,
 } from '../utils/staffStorage';
 import { recordLoginAttempt } from '../utils/authAuditStorage';
-import { dispatchPasswordResetEmail } from '../utils/assignmentNotificationService';
 import { getSupabaseClient } from '../utils/supabaseClient';
 import { ChambersCloudService } from '../services/chambersCloudService';
 import { clearInMemoryAuthToken, getInMemoryAuthToken, setInMemoryAuthToken } from '../utils/authTokenMemory';
@@ -38,9 +37,16 @@ import { clearInMemoryAuthToken, getInMemoryAuthToken, setInMemoryAuthToken } fr
 interface LandingPageProps {
   onLogin: (advocate: Advocate) => void;
   advocates?: Advocate[];
+  recoverySession?: { email: string; accessToken: string } | null;
+  onRecoveryCleared?: () => void;
 }
 
-export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: initialAdvocates }) => {
+export const LandingPage: React.FC<LandingPageProps> = ({
+  onLogin,
+  advocates: initialAdvocates,
+  recoverySession,
+  onRecoveryCleared,
+}) => {
   const settings = loadChambersSettings();
   
   // Use latest live staff roster from storage (ensures password updates and remote staff are instant)
@@ -108,6 +114,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
   const [resetErrorMessage, setResetErrorMessage] = useState<string | null>(null);
   const [isResetting, setIsResetting] = useState(false);
   const [dispatchedResetPayload, setDispatchedResetPayload] = useState<PasswordResetEmailPayload | null>(null);
+  const [serverResetChallenge, setServerResetChallenge] = useState<string | null>(null);
+  const [resetOtpCode, setResetOtpCode] = useState('');
+  const [resetLinkSentTo, setResetLinkSentTo] = useState<string | null>(null);
   const [copiedPassword, setCopiedPassword] = useState(false);
 
   // Retain vs Change Choice State
@@ -118,6 +127,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
   const [showCustomConfirmPassword, setShowCustomConfirmPassword] = useState(false);
   const [customPasswordError, setCustomPasswordError] = useState<string | null>(null);
   const [isCustomSaving, setIsCustomSaving] = useState(false);
+
+  useEffect(() => {
+    if (recoverySession?.email && recoverySession?.accessToken) {
+      setViewMode('reset_password');
+      setResetEmail(recoverySession.email);
+      setResetChoiceMode('customize');
+      setResetLinkSentTo(null);
+      setDispatchedResetPayload(null);
+      setServerResetChallenge(null);
+      setCustomPasswordError(null);
+    }
+  }, [recoverySession?.email, recoverySession?.accessToken]);
 
   // Helper for password strength calculation
   const getStrength = (pass: string) => {
@@ -596,60 +617,90 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
     }
   };
 
-  // Handle Password Reset submission: user enters email -> new password is created and sent to their email
-  const handlePasswordResetSubmit = (e: React.FormEvent) => {
+  // Handle Password Reset submission: sends verified server OTP code or Supabase recovery email link
+  const handlePasswordResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setResetErrorMessage(null);
     setDispatchedResetPayload(null);
+    setServerResetChallenge(null);
+    setResetLinkSentTo(null);
+    setResetOtpCode('');
 
-    const email = resetEmail.trim().toLowerCase();
-    if (!email) {
+    const email = normalizeEmailValue(resetEmail);
+    if (!email || !isValidEmailFormat(email)) {
       setResetErrorMessage('Please enter your registered work email address.');
       return;
     }
 
     setIsResetting(true);
 
-    setTimeout(() => {
-      setIsResetting(false);
-      const result = requestPasswordResetByEmail(email);
+    try {
+      let serverReachable = true;
+      let emailGatewayError: string | null = null;
 
-      if (!result.success || !result.staff || !result.emailPayload) {
-        recordLoginAttempt({
-          identifier: email,
-          advocate: null,
-          status: 'FAILED',
-          failureReason: `Password reset request failed: ${result.message || 'Email not found in registered staff roster'}`,
-          loginMethod: 'Password Reset',
+      try {
+        const res = await fetch('/api/auth/request-reset', {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
         });
-        setResetErrorMessage(result.message || 'Unable to find any active staff account with this email address.');
+
+        const data = await res.json().catch(() => null);
+
+        if (res.status === 404 && !data?.code) {
+          serverReachable = false;
+        } else if (res.ok && data?.success && data?.resetChallenge) {
+          setResetEmail(data.recipientEmail || email);
+          setServerResetChallenge(data.resetChallenge);
+          setResetChoiceMode('customize');
+          setCustomNewPassword('');
+          setCustomConfirmPassword('');
+          setCustomPasswordError(null);
+          return;
+        } else if (res.status === 404 && data?.code === 'STAFF_NOT_FOUND') {
+          setResetErrorMessage(data.error || `No active staff account registered for "${email}".`);
+          return;
+        } else {
+          emailGatewayError = data?.error || null;
+        }
+      } catch {
+        serverReachable = false;
+      }
+
+      // If transactional email gateway is not configured on the server, try Supabase Auth recovery email link
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        const { error: sbResetErr } = await supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: window.location.origin,
+        });
+        if (!sbResetErr) {
+          setResetLinkSentTo(email);
+          return;
+        }
+        emailGatewayError = sbResetErr.message || emailGatewayError;
+      }
+
+      // Offline / preview fallback without backend API or Supabase
+      if (!serverReachable && !supabase) {
+        const result = requestPasswordResetByEmail(email);
+        if (!result.success || !result.staff || !result.emailPayload) {
+          setResetErrorMessage(result.message || 'Unable to find any active staff account with this email address.');
+          return;
+        }
+        setStaffList(loadStaffRoster());
+        setDispatchedResetPayload(result.emailPayload);
         return;
       }
 
-      // Record successful password reset audit entry
-      recordLoginAttempt({
-        identifier: email,
-        advocate: result.staff,
-        status: 'SUCCESS',
-        loginMethod: 'Password Reset',
-      });
-
-      // Refresh staff roster state
-      const updatedRoster = loadStaffRoster();
-      setStaffList(updatedRoster);
-
-      setDispatchedResetPayload(result.emailPayload);
-
-      // Dispatch real email via the server email gateway (Resend / SMTP)
-      dispatchPasswordResetEmail(
-        result.staff.email,
-        result.staff.name,
-        result.newPassword,
-        result.emailPayload.bodyText
-      ).catch((err) => {
-        console.warn('[LandingPage] Password reset email dispatch notice:', err);
-      });
-    }, 450);
+      setResetErrorMessage(
+        emailGatewayError ||
+          'Automatic password reset email is not available right now. Please ask a Managing Advocate or System Admin to issue a one-time passcode in Team & Access.'
+      );
+    } finally {
+      setIsResetting(false);
+    }
   };
 
   const handleCopyPassword = (pass: string) => {
@@ -658,40 +709,72 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
     setTimeout(() => setCopiedPassword(false), 2500);
   };
 
-  const handleProceedToSignInWithReset = () => {
-    if (dispatchedResetPayload) {
-      const email = dispatchedResetPayload.recipientEmail;
+  const handleProceedToSignInWithReset = async () => {
+    if (!dispatchedResetPayload) {
+      setErrorMessage(null);
+      setViewMode('credentials');
+      return;
+    }
+
+    const email = dispatchedResetPayload.recipientEmail;
+    const tempPass = dispatchedResetPayload.newPassword;
+    setIsCustomSaving(true);
+    (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__ = true;
+
+    try {
+      let serverReachable = true;
+      try {
+        const loginRes = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: email, password: tempPass }),
+        });
+        if (loginRes.status === 404) {
+          serverReachable = false;
+        } else if (loginRes.ok) {
+          const loginData = await loginRes.json();
+          const issuedToken = typeof loginData?.token === 'string' ? loginData.token.trim() : '';
+          if (loginData?.success && loginData?.advocate && issuedToken) {
+            ChambersCloudService.resetServerApiCooldown();
+            setInMemoryAuthToken(issuedToken);
+            onLogin(loginData.advocate as Advocate);
+            return;
+          }
+        }
+      } catch {
+        serverReachable = false;
+      }
+
+      if (serverReachable) {
+        setResetErrorMessage(
+          'This preview password could not verify against the live server. Please sign in with a server-issued password or ask your Managing Advocate for a temporary OTP.'
+        );
+        return;
+      }
+
       const matched = findAdvocate(email);
       if (matched) {
-        // Record successful login audit
-        recordLoginAttempt({
-          identifier: email,
-          advocate: matched,
-          status: 'SUCCESS',
-          loginMethod: 'Password Reset',
-          failureReason: 'Retained dispatched secure password for session login',
-        });
         onLogin(matched);
         return;
       }
-      setUsernameOrEmail(dispatchedResetPayload.recipientEmail);
-      setPassword(dispatchedResetPayload.newPassword);
-      setSuccessMessage(
-        `Retained password for ${dispatchedResetPayload.recipientEmail}. Signed in successfully.`
-      );
+      setUsernameOrEmail(email);
+      setPassword(tempPass);
+      setViewMode('credentials');
+      setDispatchedResetPayload(null);
+    } finally {
+      (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__ = false;
+      setIsCustomSaving(false);
     }
-    setErrorMessage(null);
-    setViewMode('credentials');
-    setDispatchedResetPayload(null);
   };
 
   const handleCustomPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setCustomPasswordError(null);
 
-    if (!dispatchedResetPayload) return;
-
-    if (!customNewPassword || customNewPassword.trim().length < 6) {
+    const cleanPassword = customNewPassword.trim();
+    if (!cleanPassword || cleanPassword.length < 6) {
       setCustomPasswordError('Password must be at least 6 characters in length.');
       return;
     }
@@ -701,42 +784,126 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
       return;
     }
 
+    const activeRecoveryToken = recoverySession?.accessToken || '';
+    const activeResetEmail = normalizeEmailValue(recoverySession?.email || resetEmail || dispatchedResetPayload?.recipientEmail || '');
+
+    if (!activeRecoveryToken && serverResetChallenge && !resetOtpCode.trim()) {
+      setCustomPasswordError('Please enter the 6-digit verification code sent to your email.');
+      return;
+    }
+
     setIsCustomSaving(true);
+    (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__ = true;
 
     try {
-      const email = dispatchedResetPayload.recipientEmail;
       const supabase = getSupabaseClient();
-      if (supabase) {
-        try {
-          await supabase.auth.updateUser({ password: customNewPassword.trim() });
-        } catch (authErr) {
-          console.warn('[LandingPage] Could not update password via Supabase Auth updateUser:', authErr);
+
+      // 1. Server-verified reset via Supabase recovery JWT OR HMAC-signed Email OTP Challenge
+      if (activeRecoveryToken || serverResetChallenge) {
+        if (activeRecoveryToken && supabase) {
+          try {
+            await supabase.auth.updateUser({ password: cleanPassword });
+          } catch (authErr) {
+            console.warn('[LandingPage] Supabase Auth updateUser notice:', authErr);
+          }
         }
-      }
 
-      const res = updateStaffPasswordDirectly(email, customNewPassword.trim());
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (activeRecoveryToken) {
+          headers.Authorization = `Bearer ${activeRecoveryToken}`;
+        }
 
-      if (res.success && res.staff) {
-        // Record audit
-        recordLoginAttempt({
-          identifier: email,
-          advocate: res.staff,
-          status: 'SUCCESS',
-          loginMethod: 'Password Reset',
-          failureReason: 'User customized dispatched password upon email reset',
+        const res = await fetch('/api/auth/complete-reset', {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers,
+          body: JSON.stringify(
+            activeRecoveryToken
+              ? { newPassword: cleanPassword }
+              : {
+                  email: activeResetEmail,
+                  code: resetOtpCode.trim(),
+                  newPassword: cleanPassword,
+                  resetChallenge: serverResetChallenge,
+                }
+          ),
         });
 
-        const updatedRoster = loadStaffRoster();
-        setStaffList(updatedRoster);
+        const data = await res.json().catch(() => null);
+        const issuedToken = typeof data?.token === 'string' ? data.token.trim() : '';
 
-        // Directly authenticate user with their newly customized password
-        onLogin(res.staff);
-      } else {
-        setCustomPasswordError(res.message || 'Failed to update custom password. Please try again.');
+        if (!res.ok || !data?.success || !data?.advocate || !issuedToken) {
+          setCustomPasswordError(
+            data?.error || `Unable to complete password reset (HTTP ${res.status}). Please try again.`
+          );
+          return;
+        }
+
+        ChambersCloudService.resetServerApiCooldown();
+        setInMemoryAuthToken(issuedToken);
+
+        const verifiedAdvocate: Advocate = {
+          ...(data.advocate as Advocate),
+          email: normalizeEmailValue(data.advocate.email || activeResetEmail),
+          password: cleanPassword,
+        };
+        mergeRemoteStaffRoster([verifiedAdvocate]);
+        updateStaffPasswordDirectly(verifiedAdvocate.email, cleanPassword);
+
+        // Also establish Supabase client SDK session for Realtime / RLS
+        if (supabase && !activeRecoveryToken) {
+          try {
+            await supabase.auth.signInWithPassword({
+              email: verifiedAdvocate.email,
+              password: cleanPassword,
+            });
+          } catch {
+            // Non-fatal: server HMAC session token is already established
+          }
+        }
+
+        if (typeof window !== 'undefined' && window.location.hash.includes('type=recovery')) {
+          window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+        }
+        onRecoveryCleared?.();
+
+        recordLoginAttempt({
+          identifier: verifiedAdvocate.email,
+          advocate: verifiedAdvocate,
+          status: 'SUCCESS',
+          loginMethod: 'Password Reset',
+          failureReason: 'Verified server password reset & sign-in',
+        });
+
+        onLogin(verifiedAdvocate);
+        return;
       }
+
+      // 2. Offline-only fallback when no backend API exists
+      if (dispatchedResetPayload) {
+        const res = updateStaffPasswordDirectly(activeResetEmail, cleanPassword);
+        if (!res.success || !res.staff) {
+          setCustomPasswordError(res.message || 'Failed to update custom password. Please try again.');
+          return;
+        }
+        const serverOnline = ChambersCloudService.hasConfirmedServerApi() && !ChambersCloudService.isServerOffline();
+        if (serverOnline) {
+          setCustomPasswordError(
+            'Live server requires an email verification link or Admin-issued passcode before resetting passwords. Return to Sign In or request a recovery email.'
+          );
+          return;
+        }
+        setStaffList(loadStaffRoster());
+        onLogin(res.staff);
+        return;
+      }
+
+      setCustomPasswordError('Your password reset session has expired. Please request a new reset email.');
     } catch (err: any) {
-      setCustomPasswordError(err.message || 'Failed to update custom password.');
+      setCustomPasswordError(err?.message || 'Failed to save custom password.');
     } finally {
+      (window as any).__CHAMBERS_LOGIN_IN_PROGRESS__ = false;
       setIsCustomSaving(false);
     }
   };
@@ -764,7 +931,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                 id="btn-nav-signin"
                 onClick={() => {
                   setViewMode('credentials');
+                  setDispatchedResetPayload(null);
+                  setServerResetChallenge(null);
+                  setResetLinkSentTo(null);
+                  setResetChoiceMode('overview');
+                  setResetErrorMessage(null);
+                  setCustomPasswordError(null);
                   setErrorMessage(null);
+                  onRecoveryCleared?.();
                 }}
                 className="text-xs font-medium text-[#2C4560] bg-[#EAEFF4]/90 hover:bg-[#DEE6ED] border border-[#D3DEE8] px-3 py-1.5 rounded-xl transition cursor-pointer shadow-2xs flex items-center gap-1"
               >
@@ -901,7 +1075,34 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
           {/* ========================================================================= */}
           {viewMode === 'reset_password' && (
             <div>
-              {!dispatchedResetPayload ? (
+              {resetLinkSentTo ? (
+                <div className="space-y-4 animate-fadeIn">
+                  <div className="text-center pb-2">
+                    <div className="w-12 h-12 rounded-full bg-emerald-100 border border-emerald-200 text-emerald-700 flex items-center justify-center mx-auto mb-3">
+                      <CheckCircle2 className="w-6 h-6" />
+                    </div>
+                    <h2 className="text-xl sm:text-2xl font-bold text-[#0B2540]">
+                      Check Your Work Email
+                    </h2>
+                    <p className="text-xs sm:text-sm text-[#5B6D80] mt-1.5 leading-relaxed">
+                      We sent a password recovery link to{' '}
+                      <span className="font-semibold text-slate-900">{resetLinkSentTo}</span>. Open that email and click the link to set your custom password and sign in.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetLinkSentTo(null);
+                      setViewMode('credentials');
+                      setErrorMessage(null);
+                    }}
+                    className="w-full rounded-xl bg-[#0B2840] hover:bg-[#071E30] text-white font-semibold py-3.5 px-6 text-sm shadow-xs transition cursor-pointer"
+                  >
+                    Return to Sign In
+                  </button>
+                </div>
+              ) : !dispatchedResetPayload && !serverResetChallenge && !recoverySession ? (
                 <>
                   <div className="mb-6">
                     <div className="flex items-center gap-2 text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-xl text-xs font-semibold w-fit mb-3">
@@ -912,7 +1113,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                       Reset Portal Password
                     </h1>
                     <p className="text-xs sm:text-sm text-[#5B6D80] mt-1.5 leading-relaxed">
-                      Enter your registered work email address. A new secure login password will be generated and dispatched to your email inbox.
+                      Enter your registered work email address. A verification code or recovery link will be sent to your inbox.
                     </p>
                   </div>
 
@@ -955,12 +1156,12 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                         {isResetting ? (
                           <div className="flex items-center gap-2">
                             <div className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                            <span>Generating & Sending Password...</span>
+                            <span>Sending Reset Verification...</span>
                           </div>
                         ) : (
                           <div className="flex items-center gap-2">
                             <Send className="w-4 h-4" />
-                            <span>Send New Password to Email</span>
+                            <span>Send Recovery Email</span>
                           </div>
                         )}
                       </button>
@@ -979,7 +1180,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                     </div>
                   </form>
                 </>
-              ) : resetChoiceMode === 'customize' ? (
+              ) : resetChoiceMode === 'customize' || Boolean(serverResetChallenge) || Boolean(recoverySession) ? (
                 /* Customize Password Form View */
                 <div className="space-y-4 animate-fadeIn">
                   <div className="text-center pb-1">
@@ -990,9 +1191,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                       Set Your Custom Password
                     </h2>
                     <p className="text-xs sm:text-sm text-[#5B6D80] mt-1 leading-relaxed">
-                      Replace the temporary password for{' '}
-                      <span className="font-semibold text-slate-900">{dispatchedResetPayload.recipientEmail}</span>{' '}
-                      with your own custom password.
+                      {serverResetChallenge
+                        ? 'Enter the 6-digit verification code sent to '
+                        : 'Set a new custom password for '}
+                      <span className="font-semibold text-slate-900">
+                        {recoverySession?.email || dispatchedResetPayload?.recipientEmail || resetEmail}
+                      </span>
+                      {serverResetChallenge ? ' and choose your new password.' : '.'}
                     </p>
                   </div>
 
@@ -1004,6 +1209,25 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                   )}
 
                   <form onSubmit={handleCustomPasswordSubmit} className="space-y-3.5 pt-1">
+                    {serverResetChallenge && !recoverySession && (
+                      <div>
+                        <label className="block text-xs font-semibold text-stone-700 mb-1">
+                          6-Digit Email Verification Code <span className="text-rose-500">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          id="input-reset-otp-code"
+                          inputMode="numeric"
+                          value={resetOtpCode}
+                          onChange={(e) => setResetOtpCode(e.target.value)}
+                          placeholder="Enter 6-digit code from your email"
+                          required
+                          autoFocus
+                          className="w-full rounded-xl border border-stone-300 bg-[#FCFBFA] px-3.5 py-2.5 text-xs font-mono tracking-widest text-stone-900 focus:border-[#0B2840] focus:ring-2 focus:ring-blue-100 focus:outline-none"
+                        />
+                      </div>
+                    )}
+
                     {/* New Password */}
                     <div>
                       <label className="block text-xs font-semibold text-stone-700 mb-1">
@@ -1018,7 +1242,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                           placeholder="Enter new password (min. 6 characters)"
                           required
                           minLength={6}
-                          autoFocus
+                          autoFocus={!serverResetChallenge || Boolean(recoverySession)}
                           className="w-full rounded-xl border border-stone-300 bg-[#FCFBFA] px-3.5 py-2.5 text-xs text-stone-900 focus:border-[#0B2840] focus:ring-2 focus:ring-blue-100 focus:outline-none pr-10"
                         />
                         <button
@@ -1109,18 +1333,26 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                         type="button"
                         id="btn-cancel-custom-password"
                         onClick={() => {
-                          setResetChoiceMode('overview');
-                          setCustomPasswordError(null);
+                          if (dispatchedResetPayload) {
+                            setResetChoiceMode('overview');
+                            setCustomPasswordError(null);
+                          } else {
+                            setViewMode('credentials');
+                            setServerResetChallenge(null);
+                            setResetChoiceMode('overview');
+                            setCustomPasswordError(null);
+                            onRecoveryCleared?.();
+                          }
                         }}
                         className="w-full py-2.5 text-xs font-semibold text-[#526377] hover:text-[#0B2540] transition cursor-pointer"
                       >
-                        &larr; Keep sent password instead
+                        {dispatchedResetPayload ? '\u2190 Keep sent password instead' : '\u2190 Back to Sign In'}
                       </button>
                     </div>
                   </form>
                 </div>
-              ) : (
-                /* Success Dispatched Card View with Retain vs Change Options */
+              ) : dispatchedResetPayload ? (
+                /* Success Dispatched Card View with Retain vs Change Options (offline-only fallback) */
                 <div className="space-y-4 animate-fadeIn">
                   <div className="text-center pb-2">
                     <div className="w-12 h-12 rounded-full bg-emerald-100 border border-emerald-200 text-emerald-700 flex items-center justify-center mx-auto mb-3">
@@ -1238,7 +1470,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLogin, advocates: in
                     </button>
                   </div>
                 </div>
-              )}
+              ) : null}
             </div>
           )}
 
