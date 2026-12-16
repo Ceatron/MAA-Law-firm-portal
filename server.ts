@@ -13,8 +13,8 @@ import {
   getDefaultFromAddress,
   buildFirmBrandedHtml,
   isEmailSendingEnabled,
-} from "./server/emailService.ts";
-import { registerStaffAuthRoutes } from "./server/staffAuth.ts";
+} from "./server/emailService.js";
+import { registerStaffAuthRoutes } from "./server/staffAuth.js";
 
 const isVercel = Boolean(process.env.VERCEL);
 

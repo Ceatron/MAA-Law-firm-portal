@@ -3,7 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type { Express, Request, Response, NextFunction } from 'express';
-import { getServerSupabase } from './supabaseServer.ts';
+import { getServerSupabase } from './supabaseServer.js';
 
 const REPO_DATA_DIR = path.join(process.cwd(), 'data');
 const DATA_DIR = process.env.VERCEL ? path.join(os.tmpdir(), 'chambers_data') : REPO_DATA_DIR;

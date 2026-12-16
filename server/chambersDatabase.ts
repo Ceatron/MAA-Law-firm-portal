@@ -9,7 +9,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import { getServerSupabase } from './supabaseServer.ts';
+import { getServerSupabase } from './supabaseServer.js';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'chambers_db.json');
