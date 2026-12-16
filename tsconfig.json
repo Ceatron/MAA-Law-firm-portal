@@ -20,7 +20,13 @@
         "./*"
       ]
     },
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
     "allowImportingTsExtensions": true,
     "noEmit": true
-  }
+  },
+  "exclude": [
+    "node_modules",
+    "dist"
+  ]
 }

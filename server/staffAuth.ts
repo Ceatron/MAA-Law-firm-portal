@@ -1,14 +1,18 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type { Express, Request, Response, NextFunction } from 'express';
 import { getServerSupabase } from './supabaseServer.ts';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+const REPO_DATA_DIR = path.join(process.cwd(), 'data');
+const DATA_DIR = process.env.VERCEL ? path.join(os.tmpdir(), 'chambers_data') : REPO_DATA_DIR;
 const STAFF_DB_FILE = path.join(DATA_DIR, 'chambers_staff.json');
+const REPO_STAFF_DB_FILE = path.join(REPO_DATA_DIR, 'chambers_staff.json');
 
 const FALLBACK_SECRET_FILE = path.join(DATA_DIR, '.session_secret');
 let cachedFallbackSecret: string | Buffer | null = null;
+let inMemoryStaffStore: ServerStaffRecord[] | null = null;
 
 // Session signing key: read from env, derive deterministically from service key across Cloud Run instances,
 // or persist locally in data/.session_secret across dev restarts.
@@ -253,14 +257,23 @@ function buildDefaultStaff(): ServerStaffRecord[] {
 }
 
 function loadServerStaffStore(): ServerStaffRecord[] {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (inMemoryStaffStore && inMemoryStaffStore.length > 0) {
+    return inMemoryStaffStore;
   }
   try {
-    if (fs.existsSync(STAFF_DB_FILE)) {
-      const raw = fs.readFileSync(STAFF_DB_FILE, 'utf-8');
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const candidateFile = fs.existsSync(STAFF_DB_FILE)
+      ? STAFF_DB_FILE
+      : fs.existsSync(REPO_STAFF_DB_FILE)
+      ? REPO_STAFF_DB_FILE
+      : null;
+    if (candidateFile) {
+      const raw = fs.readFileSync(candidateFile, 'utf-8');
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
+        inMemoryStaffStore = parsed;
         return parsed;
       }
     }
@@ -268,17 +281,23 @@ function loadServerStaffStore(): ServerStaffRecord[] {
     console.warn('[Server Staff] Failed reading staff store, initializing:', err);
   }
   const initial = buildDefaultStaff();
+  inMemoryStaffStore = initial;
   saveServerStaffStore(initial);
   return initial;
 }
 
 function saveServerStaffStore(staffList: ServerStaffRecord[]): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  inMemoryStaffStore = staffList;
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const tmpFile = `${STAFF_DB_FILE}.tmp.${Date.now()}`;
+    fs.writeFileSync(tmpFile, JSON.stringify(staffList, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, STAFF_DB_FILE);
+  } catch (err) {
+    console.warn('[Server Staff] Non-fatal: could not persist staff store to disk:', err);
   }
-  const tmpFile = `${STAFF_DB_FILE}.tmp.${Date.now()}`;
-  fs.writeFileSync(tmpFile, JSON.stringify(staffList, null, 2), 'utf-8');
-  fs.renameSync(tmpFile, STAFF_DB_FILE);
 }
 
 function sanitizeStaffProfile(staff: ServerStaffRecord) {

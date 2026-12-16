@@ -3,9 +3,9 @@ dotenv.config();
 
 import express from "express";
 import http from "http";
+import os from "os";
 import path from "path";
 import fs from "fs";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import {
   sendEmail,
@@ -16,13 +16,11 @@ import {
 } from "./server/emailService.ts";
 import { registerStaffAuthRoutes } from "./server/staffAuth.ts";
 
-async function startServer() {
-  const app = express();
-  app.set("trust proxy", 1);
-  const PORT = Number(process.env.PORT) || 3000;
-  const httpServer = http.createServer(app);
+const isVercel = Boolean(process.env.VERCEL);
 
-  app.use(express.json({ limit: "10mb" }));
+export const app = express();
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "10mb" }));
 
   const getPublicSupabaseConfig = () => ({
     supabaseUrl: (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || "").trim(),
@@ -449,13 +447,19 @@ Always format output clearly using Markdown:
   // Format: [FIRMCODE]-RCP-[YEAR]-[0000] (e.g. MAA-RCP-2026-0001)
   // One counter per firm resetting each year; never reused or deleted.
   // ============================================================
-  const RECEIPT_COUNTERS_FILE = path.join(process.cwd(), "server_receipt_counters.json");
-  const PAYMENTS_LOG_FILE = path.join(process.cwd(), "server_payments_log.json");
+  const WRITABLE_DIR = isVercel ? os.tmpdir() : process.cwd();
+  const RECEIPT_COUNTERS_FILE = path.join(WRITABLE_DIR, "server_receipt_counters.json");
+  const PAYMENTS_LOG_FILE = path.join(WRITABLE_DIR, "server_payments_log.json");
+  const SEED_RECEIPT_COUNTERS_FILE = path.join(process.cwd(), "server_receipt_counters.json");
+  const SEED_PAYMENTS_LOG_FILE = path.join(process.cwd(), "server_payments_log.json");
 
   const loadCounters = (): Record<string, number> => {
     try {
       if (fs.existsSync(RECEIPT_COUNTERS_FILE)) {
         return JSON.parse(fs.readFileSync(RECEIPT_COUNTERS_FILE, "utf-8"));
+      }
+      if (isVercel && fs.existsSync(SEED_RECEIPT_COUNTERS_FILE)) {
+        return JSON.parse(fs.readFileSync(SEED_RECEIPT_COUNTERS_FILE, "utf-8"));
       }
     } catch (e) {
       console.warn("[Receipt Counter] Could not read counters file:", e);
@@ -475,6 +479,9 @@ Always format output clearly using Markdown:
     try {
       if (fs.existsSync(PAYMENTS_LOG_FILE)) {
         return JSON.parse(fs.readFileSync(PAYMENTS_LOG_FILE, "utf-8"));
+      }
+      if (isVercel && fs.existsSync(SEED_PAYMENTS_LOG_FILE)) {
+        return JSON.parse(fs.readFileSync(SEED_PAYMENTS_LOG_FILE, "utf-8"));
       }
     } catch (e) {
       console.warn("[Payments Log] Could not read log file:", e);
@@ -569,8 +576,13 @@ Always format output clearly using Markdown:
     return res.status(404).json({ success: false, error: "API route not found." });
   });
 
+async function startServer() {
+  const PORT = Number(process.env.PORT) || 3000;
+  const httpServer = http.createServer(app);
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -612,4 +624,8 @@ Always format output clearly using Markdown:
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export default app;
