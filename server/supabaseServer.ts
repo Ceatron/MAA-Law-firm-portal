@@ -9,6 +9,7 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 let serverSupabaseClient: SupabaseClient | null = null;
+let publicAuthSupabaseClient: SupabaseClient | null = null;
 
 export function getServerSupabase(): SupabaseClient | null {
   if (serverSupabaseClient) {
@@ -35,3 +36,25 @@ export function getServerSupabase(): SupabaseClient | null {
     return null;
   }
 }
+
+export function getPublicAuthSupabase(): SupabaseClient | null {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+
+  if (!url || !anonKey) {
+    return null;
+  }
+
+  try {
+    return createClient(url, anonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  } catch (err) {
+    console.error('[Server Supabase] Failed to initialize public auth client:', err);
+    return null;
+  }
+}
+

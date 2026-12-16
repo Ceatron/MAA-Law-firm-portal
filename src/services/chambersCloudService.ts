@@ -825,6 +825,7 @@ export class ChambersCloudService {
 
   static resetServerApiCooldown(): void {
     this.serverApiCooldownUntil = 0;
+    this.sessionWarmPromise = null;
   }
 
   private static isServerApiCoolingDown(): boolean {
@@ -846,6 +847,41 @@ export class ChambersCloudService {
   }
 
   private static sessionWarmPromise: Promise<string | null> | null = null;
+
+  static async establishServerSession(bearerToken?: string | null): Promise<{
+    authenticated: boolean;
+    token?: string | null;
+    advocate?: any;
+    supabaseConfigured?: boolean;
+    sessionSecretConfigured?: boolean;
+  } | null> {
+    if (this.isServerApiCoolingDown()) return null;
+    try {
+      const authToken = (bearerToken || getInMemoryAuthToken() || '').trim();
+      const headers: Record<string, string> = {};
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      const res = await fetch('/api/auth/session', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+      });
+      if (res.status === 404) {
+        this.markServerApiUnavailable();
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (data?.authenticated && typeof data?.token === 'string' && data.token.trim()) {
+        setInMemoryAuthToken(data.token.trim());
+        this.serverApiCooldownUntil = 0;
+      }
+      return data;
+    } catch {
+      return null;
+    }
+  }
 
   private static async getBestAuthToken(): Promise<string | null> {
     const memoryToken = getInMemoryAuthToken();
@@ -875,6 +911,7 @@ export class ChambersCloudService {
             }
             const res = await fetch('/api/auth/session', {
               credentials: 'same-origin',
+              cache: 'no-store',
               headers,
             });
             if (res.status === 404) {

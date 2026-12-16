@@ -28,6 +28,7 @@ app.use(express.json({ limit: "10mb" }));
   });
 
   app.get("/api/health", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, max-age=0");
     const publicCfg = getPublicSupabaseConfig();
     return res.json({
       ok: true,
@@ -37,6 +38,10 @@ app.use(express.json({ limit: "10mb" }));
           process.env.SUPABASE_SERVICE_ROLE_KEY
       ),
       supabasePublicConfigured: Boolean(publicCfg.supabaseUrl && publicCfg.supabaseAnonKey),
+      sessionSecretConfigured: Boolean(
+        (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim()) ||
+          (process.env.SUPABASE_SERVICE_ROLE_KEY && process.env.SUPABASE_SERVICE_ROLE_KEY.trim())
+      ),
     });
   });
 

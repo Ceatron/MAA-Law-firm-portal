@@ -47,7 +47,7 @@ import {
   saveAuthSession,
   clearAuthSession,
 } from './utils/authStorage';
-import { clearInMemoryAuthToken, setInMemoryAuthToken } from './utils/authTokenMemory';
+import { clearInMemoryAuthToken, getInMemoryAuthToken, setInMemoryAuthToken } from './utils/authTokenMemory';
 import {
   loadSavedMatters,
   saveStoredMattersCache,
@@ -89,6 +89,8 @@ export default function App() {
     const session = getStoredAuthSession();
     return Boolean(session?.isAuthenticated);
   });
+  const justLoggedInAtRef = useRef<number>(0);
+  const explicitLogoutInProgressRef = useRef<boolean>(false);
 
   const [activeTab, setActiveTab] = useState<string>('Overview');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
@@ -193,6 +195,9 @@ export default function App() {
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user?.email) {
+        if (session.access_token && !getInMemoryAuthToken()) {
+          void ChambersCloudService.establishServerSession(session.access_token);
+        }
         const staffRoster = loadStaffRoster();
         const matched = staffRoster.find(
           (a) => a.email.toLowerCase() === session.user.email?.toLowerCase()
@@ -207,8 +212,11 @@ export default function App() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
+    } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (event === 'SIGNED_IN' && session?.user?.email) {
+        if (session.access_token && !getInMemoryAuthToken()) {
+          void ChambersCloudService.establishServerSession(session.access_token);
+        }
         const staffRoster = loadStaffRoster();
         const matched = staffRoster.find(
           (a) => a.email.toLowerCase() === session.user.email?.toLowerCase()
@@ -219,6 +227,19 @@ export default function App() {
           saveAuthSession(matched, true);
         }
       } else if (event === 'SIGNED_OUT') {
+        // Ignore transient sign-outs triggered while switching users, right after login, or while an active server session exists
+        if (
+          (window as any).__CHAMBERS_AUTH_SWITCHING__ ||
+          explicitLogoutInProgressRef.current ||
+          (justLoggedInAtRef.current > 0 && Date.now() - justLoggedInAtRef.current < 30_000) ||
+          Boolean(getInMemoryAuthToken())
+        ) {
+          return;
+        }
+        const activeServerSession = await ChambersCloudService.establishServerSession().catch(() => null);
+        if (activeServerSession?.authenticated) {
+          return;
+        }
         clearInMemoryAuthToken();
         clearAuthSession();
         setIsAuthenticated(false);
@@ -230,7 +251,7 @@ export default function App() {
     };
   }, []);
 
-  // Sync remote staff roster & live server session on mount so roles/emails/permissions stay current
+  // Sync remote staff roster & live server session on mount/auth change so roles/emails/permissions stay current
   useEffect(() => {
     let active = true;
     const refreshCurrentAdvocateFromRoster = (roster: Advocate[], serverAdvocate?: Advocate | null) => {
@@ -266,17 +287,14 @@ export default function App() {
     const syncStaff = async () => {
       let serverAdvocate: Advocate | null = null;
       try {
-        const sessionRes = await fetch('/api/auth/session', { credentials: 'same-origin' });
-        if (sessionRes.ok) {
-          const sessionData = await sessionRes.json().catch(() => null);
-          if (active && sessionData?.authenticated) {
-            if (typeof sessionData.token === 'string' && sessionData.token.trim()) {
-              setInMemoryAuthToken(sessionData.token);
-              ChambersCloudService.resetServerApiCooldown();
-            }
-            if (sessionData.advocate) {
-              serverAdvocate = sessionData.advocate as Advocate;
-            }
+        const sessionData = await ChambersCloudService.establishServerSession();
+        if (active && sessionData?.authenticated) {
+          if (typeof sessionData.token === 'string' && sessionData.token.trim()) {
+            setInMemoryAuthToken(sessionData.token);
+            ChambersCloudService.resetServerApiCooldown();
+          }
+          if (sessionData.advocate) {
+            serverAdvocate = sessionData.advocate as Advocate;
           }
         }
       } catch {
@@ -284,7 +302,7 @@ export default function App() {
       }
 
       try {
-        const res = await fetch('/api/staff/roster');
+        const res = await fetch('/api/staff/roster', { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           if (active && Array.isArray(data?.staff) && data.staff.length > 0) {
@@ -313,28 +331,42 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [isAuthenticated]);
 
   // Auth Handlers
   const handleLogin = (advocate: Advocate) => {
+    justLoggedInAtRef.current = Date.now();
+    ChambersCloudService.resetServerApiCooldown();
     setCurrentAdvocate(advocate);
     setIsAuthenticated(true);
     saveAuthSession(advocate, true);
   };
 
   const handleLogout = async () => {
-    const supabase = getSupabaseClient();
-    if (supabase) {
-      try {
-        await supabase.auth.signOut();
-      } catch (err) {
-        console.warn('[App] Supabase signOut notice:', err);
+    explicitLogoutInProgressRef.current = true;
+    try {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        try {
+          await supabase.auth.signOut();
+        } catch (err) {
+          console.warn('[App] Supabase signOut notice:', err);
+        }
       }
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      }).catch(() => {});
+      clearInMemoryAuthToken();
+      clearAuthSession();
+      justLoggedInAtRef.current = 0;
+      setIsAuthenticated(false);
+    } finally {
+      setTimeout(() => {
+        explicitLogoutInProgressRef.current = false;
+      }, 1000);
     }
-    fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
-    clearInMemoryAuthToken();
-    clearAuthSession();
-    setIsAuthenticated(false);
   };
 
   const handleSwitchAdvocate = (advocate: Advocate) => {
@@ -482,24 +514,43 @@ export default function App() {
       }
 
       try {
-        const snapshot = await syncAllChambersDataFromCloud(currentAdvocate);
+        let snapshot = await syncAllChambersDataFromCloud(currentAdvocate);
 
         if (isCancelled) return;
 
-        const tableErrors = snapshot.snapshotMeta?.tableErrors || {};
         const supabase = getSupabaseClient();
         const sessionCheck = supabase ? await supabase.auth.getSession().catch(() => null) : null;
-        const hasSupabaseSession = Boolean(sessionCheck?.data?.session?.access_token);
+        const supabaseAccessToken = sessionCheck?.data?.session?.access_token || null;
+        const hasSupabaseSession = Boolean(supabaseAccessToken);
         const jwtEmail = sessionCheck?.data?.session?.user?.email || null;
 
+        // If snapshot reported authRequired, try recovering the server session once via cookie or Supabase JWT before giving up
+        let recoveredSessionStatus: {
+          authenticated?: boolean;
+          sessionSecretConfigured?: boolean;
+          supabaseConfigured?: boolean;
+        } | null = null;
         if (snapshot.authRequired) {
-          const allCoreEmpty =
-            (snapshot.matters?.length || 0) === 0 &&
-            (snapshot.clients?.length || 0) === 0 &&
-            (snapshot.tasks?.length || 0) === 0 &&
-            (snapshot.feeNotes?.length || 0) === 0;
+          recoveredSessionStatus = await ChambersCloudService.establishServerSession(supabaseAccessToken);
+          if (isCancelled) return;
+          if (recoveredSessionStatus?.authenticated) {
+            ChambersCloudService.resetServerApiCooldown();
+            snapshot = await syncAllChambersDataFromCloud(currentAdvocate);
+            if (isCancelled) return;
+          }
+        }
 
-          if (!hasSupabaseSession || allCoreEmpty) {
+        const tableErrors = snapshot.snapshotMeta?.tableErrors || {};
+
+        if (snapshot.authRequired) {
+          const isRecentLogin =
+            justLoggedInAtRef.current > 0 && Date.now() - justLoggedInAtRef.current < 120_000;
+          const missingPersistentSecret = recoveredSessionStatus?.sessionSecretConfigured === false;
+          const hasAnyClientAuth = hasSupabaseSession || Boolean(getInMemoryAuthToken());
+
+          // Only force-logout on an expired boot session when the server signing key is properly configured
+          // and the user did NOT just sign in on this page. Never trap the user in a login->logout loop.
+          if (!isRecentLogin && !hasAnyClientAuth && !missingPersistentSecret && justLoggedInAtRef.current === 0) {
             await handleLogout();
             toast.warning(
               'Your chambers session expired. Please sign in again to load firm records.',
@@ -510,10 +561,9 @@ export default function App() {
 
           setCloudSyncIssue({
             authRequired: true,
-            mattersNotice:
-              (snapshot.matters?.length || 0) === 0
-                ? 'Server session token was not accepted while loading protected matters & fee notes. Sign out and sign back in to restore full access.'
-                : null,
+            mattersNotice: missingPersistentSecret
+              ? 'Server session verification failed across serverless invocations because SESSION_SECRET (or SUPABASE_SERVICE_ROLE_KEY) is not set in Vercel Environment Variables.'
+              : 'Server session token was not accepted while loading protected matters & fee notes. Open Database Health Check in Settings or sign out and sign back in.',
           });
         } else if (snapshot.serverUnconfigured) {
           if (!isSupabaseConfigured() && !hasShownConfigWarningRef.current) {
