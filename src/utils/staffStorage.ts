@@ -24,6 +24,7 @@ export const SYS_ADMIN_ACCOUNT: Advocate = {
     canEditBilling: true,
     canViewFinancialInsights: true,
     canAccessTrustAudit: true,
+    canViewReports: true,
     canExportReports: true,
   },
 };
@@ -53,6 +54,7 @@ export const INITIAL_STAFF_ROSTER: Advocate[] = [
       canEditBilling: true,
       canViewFinancialInsights: true,
       canAccessTrustAudit: true,
+      canViewReports: true,
       canExportReports: true,
     },
   },
@@ -78,6 +80,7 @@ export const INITIAL_STAFF_ROSTER: Advocate[] = [
       canEditBilling: false,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: true,
     },
   },
@@ -103,6 +106,7 @@ export const INITIAL_STAFF_ROSTER: Advocate[] = [
       canEditBilling: false,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: true,
     },
   },
@@ -128,6 +132,7 @@ export const INITIAL_STAFF_ROSTER: Advocate[] = [
       canEditBilling: false,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: false,
     },
   },
@@ -153,6 +158,7 @@ export const INITIAL_STAFF_ROSTER: Advocate[] = [
       canEditBilling: true, // Invoicing Role assigned (can generate & send fee notes)
       canViewFinancialInsights: false, // Detailed financial details belong to senior / Managing Advocate!
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: true,
     },
   },
@@ -437,6 +443,7 @@ export const addStaffMember = (
       staffData.role === 'Managing Advocate' ||
       staffData.role === 'Office Manager',
     canAccessTrustAudit: staffData.role === 'System Admin' || staffData.role === 'Managing Advocate',
+    canViewReports: staffData.role === 'System Admin' || staffData.role === 'Managing Advocate',
     canExportReports: true,
   };
 

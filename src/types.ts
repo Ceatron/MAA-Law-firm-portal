@@ -30,6 +30,7 @@ export interface AdvocatePermissions {
   canEditBilling?: boolean; // Can manage fee notes, generate & dispatch fee notes (Invoicing & Billing Role)
   canViewFinancialInsights?: boolean; // Detailed firm revenue, executive financial insights, aging reports (Senior / Managing Partner only)
   canAccessTrustAudit?: boolean; // Trust and retainer account reconciliation
+  canViewReports?: boolean; // Can access the Reports tab (financial reports still require billing access)
   canExportReports?: boolean;
 }
 

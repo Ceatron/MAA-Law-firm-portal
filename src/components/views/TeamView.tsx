@@ -176,6 +176,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
       canEditBilling: false,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: true,
     } as AdvocatePermissions,
   });
@@ -438,6 +439,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
         canEditBilling: false,
         canViewFinancialInsights: false,
         canAccessTrustAudit: false,
+        canViewReports: false,
         canExportReports: true,
       },
     });
@@ -476,6 +478,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
         canEditBilling: isAdminRole || isOM, // Office Manager is assigned invoicing rights
         canViewFinancialInsights: isAdminRole, // Detailed financial details belong to senior / Managing Advocate!
         canAccessTrustAudit: isAdminRole,
+        canViewReports: isAdminRole,
         canExportReports: true,
       },
     }));
@@ -490,6 +493,7 @@ export const TeamView: React.FC<TeamViewProps> = ({
         canEditBilling: true,
         canViewFinancialInsights: true,
         canAccessTrustAudit: true,
+        canViewReports: true,
         canExportReports: true,
       },
     }));
@@ -512,13 +516,15 @@ export const TeamView: React.FC<TeamViewProps> = ({
       password: staff.password || '',
       status: staff.status || 'Active',
       avatar: staff.avatar || AFRICAN_STAFF_AVATAR_PRESETS[0].url,
-      permissions: staff.permissions || {
+      permissions: {
         canViewAllMatters: effectiveRole === 'System Admin' || effectiveRole === 'Managing Advocate' || effectiveRole === 'Office Manager',
         canManageStaff: effectiveRole === 'System Admin' || effectiveRole === 'Managing Advocate',
         canEditBilling: effectiveRole === 'System Admin' || effectiveRole === 'Managing Advocate' || effectiveRole === 'Office Manager',
         canViewFinancialInsights: effectiveRole === 'System Admin' || effectiveRole === 'Managing Advocate',
         canAccessTrustAudit: effectiveRole === 'System Admin' || effectiveRole === 'Managing Advocate',
+        canViewReports: effectiveRole === 'System Admin' || effectiveRole === 'Managing Advocate',
         canExportReports: true,
+        ...(staff.permissions || {}),
       },
     });
   };
@@ -551,7 +557,13 @@ export const TeamView: React.FC<TeamViewProps> = ({
       avatar: formData.avatar || AFRICAN_STAFF_AVATAR_PRESETS[0].url,
       status: formData.status,
       password: initialPassword,
-      permissions: formData.permissions,
+      permissions: {
+        ...formData.permissions,
+        canViewReports:
+          formData.role === 'Managing Advocate' ||
+          formData.role === 'System Admin' ||
+          Boolean(formData.permissions.canViewReports),
+      },
       isSystemAdmin: formData.role === 'System Admin',
     });
 
@@ -591,7 +603,13 @@ export const TeamView: React.FC<TeamViewProps> = ({
       billingRatePerHour: 0,
       status: formData.status,
       avatar: formData.avatar,
-      permissions: formData.permissions,
+      permissions: {
+        ...formData.permissions,
+        canViewReports:
+          formData.role === 'Managing Advocate' ||
+          formData.role === 'System Admin' ||
+          Boolean(formData.permissions.canViewReports),
+      },
       ...(trimmedPass ? { password: trimmedPass } : {}),
       isSystemAdmin: formData.role === 'System Admin',
     });
@@ -1568,6 +1586,27 @@ export const TeamView: React.FC<TeamViewProps> = ({
                   <label className="flex items-center space-x-2 text-stone-700 cursor-pointer">
                     <input
                       type="checkbox"
+                      checked={formData.role === 'Managing Advocate' || formData.role === 'System Admin' || Boolean(formData.permissions.canViewReports)}
+                      disabled={formData.role === 'Managing Advocate' || formData.role === 'System Admin'}
+                      onChange={(e) =>
+                        setFormData({
+                          ...formData,
+                          permissions: { ...formData.permissions, canViewReports: e.target.checked },
+                        })
+                      }
+                      className="rounded border-stone-300 text-[#0070ba] focus:ring-[#0070ba] disabled:opacity-50"
+                    />
+                    <span>
+                      Can view Reports
+                      {(formData.role === 'Managing Advocate' || formData.role === 'System Admin') && (
+                        <span className="text-[10px] text-blue-700 font-semibold bg-blue-50 border border-blue-200 rounded px-1.5 py-0.2 ml-1">Included</span>
+                      )}
+                    </span>
+                  </label>
+
+                  <label className="flex items-center space-x-2 text-stone-700 cursor-pointer">
+                    <input
+                      type="checkbox"
                       checked={formData.permissions.canExportReports}
                       onChange={(e) =>
                         setFormData({
@@ -1897,6 +1936,27 @@ export const TeamView: React.FC<TeamViewProps> = ({
                       className="rounded border-stone-300 text-[#0070ba] focus:ring-[#0070ba]"
                     />
                     <span>Access Trust Account Audits</span>
+                  </label>
+
+                  <label className="flex items-center space-x-2 text-stone-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formData.role === 'Managing Advocate' || formData.role === 'System Admin' || Boolean(formData.permissions.canViewReports)}
+                      disabled={formData.role === 'Managing Advocate' || formData.role === 'System Admin'}
+                      onChange={(e) =>
+                        setFormData({
+                          ...formData,
+                          permissions: { ...formData.permissions, canViewReports: e.target.checked },
+                        })
+                      }
+                      className="rounded border-stone-300 text-[#0070ba] focus:ring-[#0070ba] disabled:opacity-50"
+                    />
+                    <span>
+                      Can view Reports
+                      {(formData.role === 'Managing Advocate' || formData.role === 'System Admin') && (
+                        <span className="text-[10px] text-blue-700 font-semibold bg-blue-50 border border-blue-200 rounded px-1.5 py-0.2 ml-1">Included</span>
+                      )}
+                    </span>
                   </label>
 
                   <label className="flex items-center space-x-2 text-stone-700 cursor-pointer">

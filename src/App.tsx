@@ -29,6 +29,7 @@ import { TeamView } from './components/views/TeamView';
 import { SettingsView } from './components/views/SettingsView';
 import { ClientServicesView } from './components/views/ClientServicesView';
 import { AuditTrailView } from './components/views/AuditTrailView';
+import { ReportsView } from './components/views/ReportsView';
 
 import { mockAdvocates } from './data/mockData';
 import {
@@ -39,6 +40,8 @@ import {
   Client,
   TaskItem,
   FeeNote,
+  PaymentRecord,
+  TimeEntry,
 } from './types';
 import { LandingPage } from './components/LandingPage';
 import { loadStaffRoster, isSysAdminUser, mergeRemoteStaffRoster } from './utils/staffStorage';
@@ -70,6 +73,8 @@ import {
   loadSavedNotifications,
   saveStoredNotificationsCache,
   loadSavedFeeNotes,
+  loadSavedPayments,
+  loadSavedTimeEntries,
   isDummyFeeNote,
   isDummyPayment,
   isDummyMatter,
@@ -186,12 +191,27 @@ export default function App() {
     isManagingAdvocate ||
     Boolean(currentAdvocate.permissions?.canViewFinancialInsights);
 
-  // Fallback if current active tab is Billing but user doesn't have billing rights
+  // Reports tab is visible only to SYS admin, Managing Advocate, or staff explicitly granted canViewReports
+  const canAccessReports =
+    isSystemAdmin ||
+    isManagingAdvocate ||
+    Boolean(currentAdvocate.permissions?.canViewReports);
+
+  // Export CSV/PDF buttons require canExportReports (default on for System Admin / Managing Advocate unless revoked)
+  const canExportReports =
+    isSystemAdmin ||
+    (currentAdvocate.role === 'Managing Advocate' &&
+      currentAdvocate.permissions?.canExportReports !== false) ||
+    Boolean(currentAdvocate.permissions?.canExportReports);
+
+  // Fallback if current active tab is Billing or Reports without access
   useEffect(() => {
     if (activeTab === 'Billing' && !canAccessBilling) {
       setActiveTab('Overview');
+    } else if (activeTab === 'Reports' && !canAccessReports) {
+      setActiveTab('Overview');
     }
-  }, [activeTab, canAccessBilling]);
+  }, [activeTab, canAccessBilling, canAccessReports]);
 
   // Sync staff roster state across application when updated
   useEffect(() => {
@@ -577,6 +597,20 @@ export default function App() {
       ) {
         setFeeNotes(snapshot.feeNotes);
       }
+      if (
+        Array.isArray(snapshot.payments) &&
+        (snapshot.payments.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.payments))
+      ) {
+        setPayments(snapshot.payments);
+      }
+      if (
+        Array.isArray(snapshot.timeEntries) &&
+        (snapshot.timeEntries.length > 0 ||
+          (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.time_entries))
+      ) {
+        setTimeEntries(snapshot.timeEntries);
+      }
 
       if (!snapshot.authRequired && !snapshot.serverUnconfigured) {
         setCloudSyncIssue(null);
@@ -621,6 +655,8 @@ export default function App() {
   );
   const [notifications, setNotifications] = useState(() => loadSavedNotifications());
   const [feeNotes, setFeeNotes] = useState<FeeNote[]>(() => loadSavedFeeNotes());
+  const [payments, setPayments] = useState<PaymentRecord[]>(() => loadSavedPayments());
+  const [timeEntries, setTimeEntries] = useState<TimeEntry[]>(() => loadSavedTimeEntries());
 
   // Proactively purge exact legacy dummy records from browser storage without touching real records
   useEffect(() => {
@@ -692,6 +728,7 @@ export default function App() {
             const cleaned = parsed.filter((p: any) => !isDummyPayment(p));
             if (cleaned.length !== parsed.length) {
               localStorage.setItem('muthoni_ahago_payments_v1', JSON.stringify(cleaned));
+              setPayments(cleaned);
             }
           }
         } catch {}
@@ -732,13 +769,18 @@ export default function App() {
     feeNotesNotice?: string | null;
   } | null>(null);
   const [openSettingsSection, setOpenSettingsSection] = useState<'hub' | 'data-health'>('hub');
+  const [isLoadingCloudData, setIsLoadingCloudData] = useState<boolean>(false);
 
   // Central Chambers Direct Cloud Data Initialization with Role-Scoping
   useEffect(() => {
-    if (!isAuthenticated || isRecoveryMode) return;
+    if (!isAuthenticated || isRecoveryMode) {
+      setIsLoadingCloudData(false);
+      return;
+    }
     let isCancelled = false;
 
     const loadCloudData = async () => {
+      setIsLoadingCloudData(true);
       // Auto-migrate local storage data on first boot if not already migrated
       if (isSupabaseConfigured()) {
         SupabaseMigrationService.autoMigrateOnFirstBoot().catch((err) =>
@@ -894,8 +936,26 @@ export default function App() {
         ) {
           setFeeNotes(snapshot.feeNotes);
         }
+        if (
+          Array.isArray(snapshot.payments) &&
+          (snapshot.payments.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.payments))
+        ) {
+          setPayments(snapshot.payments);
+        }
+        if (
+          Array.isArray(snapshot.timeEntries) &&
+          (snapshot.timeEntries.length > 0 ||
+            (!snapshot.authRequired && !snapshot.serverUnconfigured && !tableErrors.time_entries))
+        ) {
+          setTimeEntries(snapshot.timeEntries);
+        }
       } catch (err) {
         console.warn('[App] Direct cloud data fetch error, maintaining cached store:', err);
+      } finally {
+        if (!isCancelled) {
+          setIsLoadingCloudData(false);
+        }
       }
     };
 
@@ -940,6 +1000,12 @@ export default function App() {
     const handleRemoteFeeNotes = (e: any) => {
       if (Array.isArray(e.detail)) setFeeNotes(e.detail);
     };
+    const handleRemotePayments = (e: any) => {
+      if (Array.isArray(e.detail)) setPayments(e.detail);
+    };
+    const handleRemoteTimeEntries = (e: any) => {
+      if (Array.isArray(e.detail)) setTimeEntries(e.detail);
+    };
 
     window.addEventListener('chambers-matters-updated', handleRemoteMatters);
     window.addEventListener('chambers-tasks-updated', handleRemoteTasks);
@@ -948,6 +1014,8 @@ export default function App() {
     window.addEventListener('chambers-activities-updated', handleRemoteActivities);
     window.addEventListener('chambers-notifications-updated', handleRemoteNotifications);
     window.addEventListener('chambers-invoices-updated', handleRemoteFeeNotes);
+    window.addEventListener('chambers-payments-updated', handleRemotePayments);
+    window.addEventListener('chambers-time-entries-updated', handleRemoteTimeEntries);
 
     return () => {
       cleanup();
@@ -958,6 +1026,8 @@ export default function App() {
       window.removeEventListener('chambers-activities-updated', handleRemoteActivities);
       window.removeEventListener('chambers-notifications-updated', handleRemoteNotifications);
       window.removeEventListener('chambers-invoices-updated', handleRemoteFeeNotes);
+      window.removeEventListener('chambers-payments-updated', handleRemotePayments);
+      window.removeEventListener('chambers-time-entries-updated', handleRemoteTimeEntries);
     };
   }, []);
 
@@ -1426,6 +1496,7 @@ export default function App() {
         isCollapsed={isSidebarCollapsed}
         setIsCollapsed={setIsSidebarCollapsed}
         canAccessBilling={canAccessBilling}
+        canAccessReports={canAccessReports}
       />
 
       {/* Main Workspace Area */}
@@ -1569,6 +1640,24 @@ export default function App() {
               isManagingAdvocate={isManagingAdvocate}
               advocates={advocates}
               onUpdateAdvocates={setAdvocates}
+            />
+          )}
+
+          {activeTab === 'Reports' && canAccessReports && (
+            <ReportsView
+              matters={matters}
+              clients={clients}
+              tasks={tasks}
+              deadlines={deadlines}
+              feeNotes={feeNotes}
+              payments={payments}
+              timeEntries={timeEntries}
+              advocates={advocates}
+              currentAdvocate={currentAdvocate}
+              isManagingAdvocate={isManagingAdvocate}
+              canAccessBilling={canAccessBilling}
+              canExportReports={canExportReports}
+              isLoading={isLoadingCloudData}
             />
           )}
 

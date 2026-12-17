@@ -138,6 +138,7 @@ const DEFAULT_STAFF_SEEDS: Array<Omit<ServerStaffRecord, 'passwordHash'> & { ini
       canEditBilling: true,
       canViewFinancialInsights: true,
       canAccessTrustAudit: true,
+      canViewReports: true,
       canExportReports: true,
     },
     initialPassword: 'password123',
@@ -164,6 +165,7 @@ const DEFAULT_STAFF_SEEDS: Array<Omit<ServerStaffRecord, 'passwordHash'> & { ini
       canEditBilling: true,
       canViewFinancialInsights: true,
       canAccessTrustAudit: true,
+      canViewReports: true,
       canExportReports: true,
     },
     initialPassword: 'password123',
@@ -189,6 +191,7 @@ const DEFAULT_STAFF_SEEDS: Array<Omit<ServerStaffRecord, 'passwordHash'> & { ini
       canEditBilling: false,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: true,
     },
     initialPassword: 'password123',
@@ -214,6 +217,7 @@ const DEFAULT_STAFF_SEEDS: Array<Omit<ServerStaffRecord, 'passwordHash'> & { ini
       canEditBilling: false,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: true,
     },
     initialPassword: 'password123',
@@ -239,6 +243,7 @@ const DEFAULT_STAFF_SEEDS: Array<Omit<ServerStaffRecord, 'passwordHash'> & { ini
       canEditBilling: false,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: false,
     },
     initialPassword: 'password123',
@@ -264,6 +269,7 @@ const DEFAULT_STAFF_SEEDS: Array<Omit<ServerStaffRecord, 'passwordHash'> & { ini
       canEditBilling: true,
       canViewFinancialInsights: false,
       canAccessTrustAudit: false,
+      canViewReports: false,
       canExportReports: true,
     },
     initialPassword: 'password123',
@@ -319,6 +325,35 @@ function saveServerStaffStore(staffList: ServerStaffRecord[]): void {
   } catch (err) {
     console.warn('[Server Staff] Non-fatal: could not persist staff store to disk:', err);
   }
+}
+
+const KNOWN_BOOLEAN_PERMISSION_KEYS = new Set([
+  'canViewAllMatters',
+  'canManageStaff',
+  'canEditBilling',
+  'canViewFinancialInsights',
+  'canAccessTrustAudit',
+  'canViewReports',
+  'canExportReports',
+]);
+
+function mergeStaffPermissions(
+  base?: Record<string, any> | null,
+  incoming?: Record<string, any> | null
+): Record<string, any> {
+  const result: Record<string, any> = {};
+  for (const source of [base, incoming]) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+    for (const [key, val] of Object.entries(source)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (KNOWN_BOOLEAN_PERMISSION_KEYS.has(key)) {
+        if (val !== undefined) result[key] = Boolean(val);
+      } else {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
 }
 
 function sanitizeStaffProfile(staff: ServerStaffRecord) {
@@ -595,10 +630,7 @@ function mapSupabaseStaffRow(staffRow: any, fallback?: Partial<ServerStaffRecord
     joinedDate: staffRow?.joined_date || fallback?.joinedDate || '2024-01-01',
     isDeveloper: Boolean(staffRow?.is_developer ?? fallback?.isDeveloper),
     isSystemAdmin: Boolean(staffRow?.is_system_admin ?? fallback?.isSystemAdmin),
-    permissions:
-      staffRow?.permissions && Object.keys(staffRow.permissions).length > 0
-        ? { ...(fallback?.permissions || {}), ...staffRow.permissions }
-        : fallback?.permissions || {},
+    permissions: mergeStaffPermissions(fallback?.permissions, staffRow?.permissions),
     passwordHash: fallback?.passwordHash || '',
     activeOtp: fallback?.activeOtp,
   };
@@ -1123,10 +1155,7 @@ export function registerStaffAuthRoutes(app: Express): void {
                 changed = true;
               } else {
                 const updatedRole = row.role || existing.role;
-                const updatedPerms =
-                  row.permissions && Object.keys(row.permissions).length > 0
-                    ? { ...(existing.permissions || {}), ...row.permissions }
-                    : existing.permissions || {};
+                const updatedPerms = mergeStaffPermissions(existing.permissions, row.permissions);
                 if (
                   updatedRole !== existing.role ||
                   Boolean(row.is_system_admin) !== Boolean(existing.isSystemAdmin) ||
@@ -1443,7 +1472,7 @@ export function registerStaffAuthRoutes(app: Express): void {
         joinedDate: String(staff.joinedDate || existing?.joinedDate || new Date().toISOString().split('T')[0]),
         isSystemAdmin: Boolean(staff.isSystemAdmin ?? existing?.isSystemAdmin),
         isDeveloper: Boolean(staff.isDeveloper ?? existing?.isDeveloper),
-        permissions: staff.permissions || existing?.permissions || {},
+        permissions: mergeStaffPermissions(existing?.permissions, staff.permissions),
         passwordHash:
           typeof password === 'string' && password.trim()
             ? hashSecret(password.trim())

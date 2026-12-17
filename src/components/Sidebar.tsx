@@ -21,6 +21,7 @@ import {
   Headphones,
   Scale,
   FileStack,
+  BarChart3,
 } from 'lucide-react';
 import { CompanyLogo } from './CompanyLogo';
 
@@ -38,6 +39,7 @@ interface SidebarProps {
   isCollapsed?: boolean;
   setIsCollapsed?: (collapsed: boolean | ((prev: boolean) => boolean)) => void;
   canAccessBilling?: boolean;
+  canAccessReports?: boolean;
 }
 
 interface NavSection {
@@ -65,6 +67,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isCollapsed: controlledIsCollapsed,
   setIsCollapsed: controlledSetIsCollapsed,
   canAccessBilling = false,
+  canAccessReports = false,
 }) => {
   const [internalCollapsed, setInternalCollapsed] = useState<boolean>(() => {
     try {
@@ -124,6 +127,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       title: 'Administration',
       items: [
         { id: 'Team', label: 'Team', icon: UserCheck },
+        ...(canAccessReports ? [{ id: 'Reports', label: 'Reports', icon: BarChart3 }] : []),
         { id: 'Settings', label: 'Settings', icon: Settings },
       ],
     },
