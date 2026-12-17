@@ -33,6 +33,49 @@ export type UpcomingHorizonDays = 7 | 14 | 30;
 
 export type AgingBucketKey = 'current' | '1_30' | '31_60' | '61_90' | '90_plus';
 
+export const MATTER_STATUS_ACTIVE_PREFIX = '__active_prefix__';
+
+export type AgingBucketFilter = 'all' | 'overdue' | AgingBucketKey;
+
+export type UpcomingUrgencyFilter =
+  | 'all'
+  | 'overdue'
+  | 'within_48h'
+  | 'urgent'
+  | 'upcoming_later';
+
+export interface FeesBilledFilters {
+  clientName?: string;
+  invoiceStatus?: string;
+  paymentMethod?: string;
+}
+
+export interface AgedReceivablesFilters {
+  clientName?: string;
+  bucket?: AgingBucketFilter;
+  invoiceStatus?: string;
+}
+
+export interface MatterStatusFilters {
+  status?: string;
+  practiceArea?: string;
+  priority?: string;
+  clientName?: string;
+}
+
+export interface UpcomingCourtDatesFilters {
+  urgency?: UpcomingUrgencyFilter;
+  eventType?: string;
+  priority?: string;
+  clientName?: string;
+}
+
+export interface UnbilledTimeWipFilters {
+  matterKey?: string;
+  clientName?: string;
+  activityType?: string;
+}
+
 export interface ResolvedDateRange {
   preset: DateRangePreset;
   start: Date;
@@ -820,14 +863,33 @@ function enumerateMonthBuckets(start: Date, end: Date): Array<{ monthKey: string
   return buckets;
 }
 
+function isActiveFilter(value?: string): value is string {
+  return Boolean(value && value !== 'all');
+}
+
+function matchesTextFilter(candidate: unknown, filter?: string): boolean {
+  if (!isActiveFilter(filter)) return true;
+  return normalizeKey(candidate) === normalizeKey(filter);
+}
+
+export function matchesMatterStatusFilter(status: unknown, filter?: string): boolean {
+  if (!isActiveFilter(filter)) return true;
+  const key = normalizeKey(status);
+  if (filter === MATTER_STATUS_ACTIVE_PREFIX) {
+    return key === 'active' || key === 'active -' || key.startsWith('active -');
+  }
+  return key === normalizeKey(filter);
+}
+
 export function calculateFeesBilledVsCollected(params: {
   feeNotes: ReadonlyArray<FeeNote>;
   payments: ReadonlyArray<PaymentRecord>;
   matters: ReadonlyArray<LegalMatter>;
   range: ResolvedDateRange;
   selectedAdvocate?: Advocate | null;
+  filters?: FeesBilledFilters;
 }): FeesBilledVsCollectedReport {
-  const { feeNotes, payments, matters, range, selectedAdvocate } = params;
+  const { feeNotes, payments, matters, range, selectedAdvocate, filters } = params;
   const matterIndex = buildMatterIndex(matters);
 
   const feeNoteById = new Map<string, FeeNote>();
@@ -852,14 +914,18 @@ export function calculateFeesBilledVsCollected(params: {
 
   for (const fn of feeNotes) {
     if (!fn || isCancelledOrVoidedFeeNote(fn)) continue;
-    if (selectedAdvocate) {
-      const linked = findMatterForRef(matterIndex, {
-        matterId: getField<string>(fn, 'matterId', 'matter_id'),
-        matterRef: getField<string>(fn, 'matterRef', 'matter_ref'),
-        matterTitle: getField<string>(fn, 'matterTitle', 'matter_title'),
-      });
-      if (!matterMatchesAdvocate(linked, selectedAdvocate)) continue;
-    }
+    const linked = findMatterForRef(matterIndex, {
+      matterId: getField<string>(fn, 'matterId', 'matter_id'),
+      matterRef: getField<string>(fn, 'matterRef', 'matter_ref'),
+      matterTitle: getField<string>(fn, 'matterTitle', 'matter_title'),
+    });
+    if (selectedAdvocate && !matterMatchesAdvocate(linked, selectedAdvocate)) continue;
+
+    const fnClientName =
+      normalizeText(getField<string>(fn, 'clientName', 'client_name')) ||
+      normalizeText(linked?.clientName);
+    if (!matchesTextFilter(fnClientName, filters?.clientName)) continue;
+    if (!matchesTextFilter(getField<string>(fn, 'status', 'status'), filters?.invoiceStatus)) continue;
 
     const issued = parseReportDate(getField<string>(fn, 'dateIssued', 'date_issued'));
     if (!issued || !isDateWithinRange(issued, range.start, range.end)) continue;
@@ -876,22 +942,39 @@ export function calculateFeesBilledVsCollected(params: {
 
   for (const p of payments) {
     if (!p || isVoidedPayment(p)) continue;
-    if (selectedAdvocate) {
-      const invId = getField<string>(p, 'invoiceId', 'invoice_id');
-      const invNum = normalizeKey(getField<string>(p, 'invoiceNumber', 'invoice_number'));
-      const linkedInvoice = (invId ? feeNoteById.get(invId) : undefined) ?? feeNoteByNumber.get(invNum);
-      const linkedMatter = linkedInvoice
-        ? findMatterForRef(matterIndex, {
-            matterId: getField<string>(linkedInvoice, 'matterId', 'matter_id'),
-            matterRef: getField<string>(linkedInvoice, 'matterRef', 'matter_ref'),
-            matterTitle: getField<string>(linkedInvoice, 'matterTitle', 'matter_title'),
-          })
-        : findMatterForRef(matterIndex, {
-            matterId: getField<string>(p, 'matterId', 'matter_id'),
-            matterRef: getField<string>(p, 'matterRef', 'matter_ref'),
-            matterTitle: getField<string>(p, 'matterTitle', 'matter_title'),
-          });
-      if (!matterMatchesAdvocate(linkedMatter, selectedAdvocate)) continue;
+
+    if (!matchesTextFilter(getField<string>(p, 'paymentMethod', 'payment_method'), filters?.paymentMethod)) {
+      continue;
+    }
+
+    const invId = getField<string>(p, 'invoiceId', 'invoice_id');
+    const invNum = normalizeKey(getField<string>(p, 'invoiceNumber', 'invoice_number'));
+    const linkedInvoice = (invId ? feeNoteById.get(invId) : undefined) ?? feeNoteByNumber.get(invNum);
+    const linkedMatter = linkedInvoice
+      ? findMatterForRef(matterIndex, {
+          matterId: getField<string>(linkedInvoice, 'matterId', 'matter_id'),
+          matterRef: getField<string>(linkedInvoice, 'matterRef', 'matter_ref'),
+          matterTitle: getField<string>(linkedInvoice, 'matterTitle', 'matter_title'),
+        })
+      : findMatterForRef(matterIndex, {
+          matterId: getField<string>(p, 'matterId', 'matter_id'),
+          matterRef: getField<string>(p, 'matterRef', 'matter_ref'),
+          matterTitle: getField<string>(p, 'matterTitle', 'matter_title'),
+        });
+
+    if (selectedAdvocate && !matterMatchesAdvocate(linkedMatter, selectedAdvocate)) continue;
+
+    const pClientName =
+      normalizeText(getField<string>(p, 'clientName', 'client_name')) ||
+      normalizeText(linkedInvoice?.clientName) ||
+      normalizeText(linkedMatter?.clientName);
+    if (!matchesTextFilter(pClientName, filters?.clientName)) continue;
+
+    if (isActiveFilter(filters?.invoiceStatus)) {
+      if (!linkedInvoice || isCancelledOrVoidedFeeNote(linkedInvoice)) continue;
+      if (!matchesTextFilter(getField<string>(linkedInvoice, 'status', 'status'), filters.invoiceStatus)) {
+        continue;
+      }
     }
 
     const payDate = parseReportDate(getField<string>(p, 'paymentDate', 'payment_date'));
@@ -959,8 +1042,9 @@ export function calculateAgedReceivables(params: {
   range: ResolvedDateRange;
   selectedAdvocate?: Advocate | null;
   now?: Date;
+  filters?: AgedReceivablesFilters;
 }): AgedReceivablesReport {
-  const { feeNotes, matters, range, selectedAdvocate } = params;
+  const { feeNotes, matters, range, selectedAdvocate, filters } = params;
   const today = startOfDay(params.now ?? new Date());
   const rangeEndDay = startOfDay(range.end);
   const asOfDate = rangeEndDay.getTime() < today.getTime() ? rangeEndDay : today;
@@ -974,6 +1058,7 @@ export function calculateAgedReceivables(params: {
 
   for (const fn of feeNotes) {
     if (!fn || isCancelledOrVoidedFeeNote(fn) || isPaidFeeNote(fn)) continue;
+    if (!matchesTextFilter(getField<string>(fn, 'status', 'status'), filters?.invoiceStatus)) continue;
 
     const balance = getFeeNoteBalance(fn);
     if (balance <= 0.004) continue;
@@ -998,11 +1083,20 @@ export function calculateAgedReceivables(params: {
     const daysOverdue = Math.max(0, rawDaysOverdue);
     const bucket = classifyAgingBucket(rawDaysOverdue);
 
+    if (isActiveFilter(filters?.bucket)) {
+      if (filters.bucket === 'overdue') {
+        if (bucket === 'current') continue;
+      } else if (bucket !== filters.bucket) {
+        continue;
+      }
+    }
+
     const clientId = normalizeText(getField<string>(fn, 'clientId', 'client_id')) || linkedMatter?.clientId || '';
     const clientName =
       normalizeText(getField<string>(fn, 'clientName', 'client_name')) ||
       normalizeText(linkedMatter?.clientName) ||
       'Unassigned Client';
+    if (!matchesTextFilter(clientName, filters?.clientName)) continue;
     const clientKey = clientId ? `id:${clientId}` : `name:${normalizeKey(clientName)}`;
 
     const invoiceRow: AgedInvoiceRow = {
@@ -1088,8 +1182,9 @@ export function calculateMatterStatusOverview(params: {
   clients: ReadonlyArray<Client>;
   range: ResolvedDateRange;
   selectedAdvocate?: Advocate | null;
+  filters?: MatterStatusFilters;
 }): MatterStatusOverviewReport {
-  const { matters, clients, range, selectedAdvocate } = params;
+  const { matters, clients, range, selectedAdvocate, filters } = params;
   const clientById = new Map<string, Client>();
   for (const c of clients) {
     if (c?.id) clientById.set(c.id, c);
@@ -1127,6 +1222,11 @@ export function calculateMatterStatusOverview(params: {
       normalizeText(m.clientName) ||
       normalizeText(clientById.get(m.clientId)?.name) ||
       '-';
+
+    if (!matchesMatterStatusFilter(status, filters?.status)) continue;
+    if (!matchesTextFilter(practiceArea, filters?.practiceArea)) continue;
+    if (!matchesTextFilter(priority, filters?.priority)) continue;
+    if (!matchesTextFilter(clientName, filters?.clientName)) continue;
 
     const closed = isClosedOrArchivedMatter(m);
     if (!closed) totalActive += 1;
@@ -1273,8 +1373,9 @@ export function calculateUpcomingCourtDates(params: {
   horizonDays: UpcomingHorizonDays;
   selectedAdvocate?: Advocate | null;
   now?: Date;
+  filters?: UpcomingCourtDatesFilters;
 }): UpcomingCourtDatesReport {
-  const { matters, deadlines, clients, horizonDays, selectedAdvocate } = params;
+  const { matters, deadlines, clients, horizonDays, selectedAdvocate, filters } = params;
   const nowDate = params.now ?? new Date();
   const todayStart = startOfDay(nowDate);
   const horizonEnd = endOfDay(
@@ -1417,9 +1518,22 @@ export function calculateUpcomingCourtDates(params: {
     });
   }
 
-  const rows = Array.from(deduped.values()).sort(
-    (a, b) => a.timestamp - b.timestamp || a.matterTitle.localeCompare(b.matterTitle)
-  );
+  const rows = Array.from(deduped.values())
+    .filter((row) => {
+      if (isActiveFilter(filters?.urgency)) {
+        if (filters.urgency === 'overdue' && !row.isOverdue) return false;
+        if (filters.urgency === 'within_48h' && !row.isDueWithin48Hours) return false;
+        if (filters.urgency === 'urgent' && !row.isOverdue && !row.isDueWithin48Hours) return false;
+        if (filters.urgency === 'upcoming_later' && (row.isOverdue || row.isDueWithin48Hours)) {
+          return false;
+        }
+      }
+      if (!matchesTextFilter(row.type, filters?.eventType)) return false;
+      if (!matchesTextFilter(row.priority, filters?.priority)) return false;
+      if (!matchesTextFilter(row.clientName, filters?.clientName)) return false;
+      return true;
+    })
+    .sort((a, b) => a.timestamp - b.timestamp || a.matterTitle.localeCompare(b.matterTitle));
 
   let overdueCount = 0;
   let dueWithin48HoursCount = 0;
@@ -1482,8 +1596,9 @@ export function calculateUnbilledTimeWip(params: {
   matters: ReadonlyArray<LegalMatter>;
   range: ResolvedDateRange;
   selectedAdvocate?: Advocate | null;
+  filters?: UnbilledTimeWipFilters;
 }): UnbilledTimeWipReport {
-  const { timeEntries, matters, range, selectedAdvocate } = params;
+  const { timeEntries, matters, range, selectedAdvocate, filters } = params;
   const matterIndex = buildMatterIndex(matters);
 
   interface MutableMatterAgg {
@@ -1588,6 +1703,12 @@ export function calculateUnbilledTimeWip(params: {
       ? `ref:${normalizeKey(matterRef)}`
       : `title:${normalizeKey(matterTitle)}`;
     const clientName = normalizeText(linkedMatter?.clientName) || '-';
+    const activityType = normalizeText(getField<string>(te, 'activityType', 'activity_type'));
+
+    if (isActiveFilter(filters?.matterKey) && matterKey !== filters.matterKey) continue;
+    if (!matchesTextFilter(clientName, filters?.clientName)) continue;
+    if (!matchesTextFilter(activityType, filters?.activityType)) continue;
+
     const entryISO = entryDate ? formatISODate(entryDate) : '';
 
     let mAgg = matterMap.get(matterKey);

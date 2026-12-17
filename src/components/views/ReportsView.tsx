@@ -30,6 +30,7 @@ import {
   TrendingUp,
   AlertTriangle,
   Users,
+  X,
 } from 'lucide-react';
 import {
   Advocate,
@@ -45,6 +46,7 @@ import { isSysAdminUser } from '../../utils/staffStorage';
 import { loadChambersSettings } from '../../utils/settingsStorage';
 import { namesMatch } from '../../utils/visibilityRules';
 import {
+  AgingBucketFilter,
   AgingBucketKey,
   AGING_BUCKET_META,
   calculateAgedReceivables,
@@ -59,11 +61,13 @@ import {
   formatISODate,
   formatKES,
   formatPercent,
+  MATTER_STATUS_ACTIVE_PREFIX,
   ReportId,
   resolveDateRange,
   safeNum,
   scopeReportData,
   UpcomingHorizonDays,
+  UpcomingUrgencyFilter,
 } from '../../utils/reportCalculations';
 
 export interface ReportsViewProps {
@@ -718,6 +722,136 @@ const EmptyReportState: React.FC<EmptyReportStateProps> = ({
   </div>
 );
 
+interface FilterSelectOption {
+  value: string;
+  label: string;
+}
+
+interface FilterSelectProps {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: ReadonlyArray<FilterSelectOption>;
+  allLabel: string;
+}
+
+const FilterSelect: React.FC<FilterSelectProps> = ({
+  id,
+  label,
+  value,
+  onChange,
+  options,
+  allLabel,
+}) => {
+  const isFiltered = value !== 'all';
+  return (
+    <div className="flex flex-col gap-1 min-w-[155px] flex-1 sm:flex-initial">
+      <label
+        htmlFor={id}
+        className="text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+      >
+        {label}
+      </label>
+      <div className="relative">
+        <select
+          id={id}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          className={`w-full appearance-none rounded-lg border py-1.5 pl-3 pr-8 text-xs font-medium transition-colors focus:border-[#0b1f2d] focus:outline-none ${
+            isFiltered
+              ? 'border-[#0b1f2d] bg-[#0b1f2d]/[0.04] text-[#0b1f2d]'
+              : 'border-slate-300 bg-white text-slate-800'
+          }`}
+        >
+          <option value="all">{allLabel}</option>
+          {options.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+        <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+      </div>
+    </div>
+  );
+};
+
+const MATTER_STATUS_BASE_OPTIONS: ReadonlyArray<FilterSelectOption> = [
+  { value: 'Active - In Court', label: 'Active - In Court' },
+  { value: 'Filing Pending', label: 'Filing Pending' },
+  { value: 'Completed', label: 'Completed' },
+  { value: 'Archived', label: 'Archived' },
+  { value: MATTER_STATUS_ACTIVE_PREFIX, label: 'Active - (All)' },
+  { value: 'Interlocutory', label: 'Interlocutory' },
+  { value: 'Settlement Negotiation', label: 'Settlement Negotiation' },
+];
+
+const INVOICE_STATUS_DEFAULTS = ['Unpaid', 'Partially Paid', 'Paid', 'Overdue', 'Pending'];
+const OPEN_INVOICE_STATUS_DEFAULTS = ['Unpaid', 'Partially Paid', 'Overdue', 'Pending'];
+const PAYMENT_METHOD_DEFAULTS = ['M-Pesa', 'Bank Transfer', 'Cheque'];
+const MATTER_PRIORITY_DEFAULTS = ['High', 'Medium', 'Low'];
+const UPCOMING_PRIORITY_DEFAULTS = ['Urgent', 'High', 'Medium', 'Low'];
+const ACTIVITY_TYPE_DEFAULTS = [
+  'Court Appearance',
+  'Legal Research',
+  'Document Drafting',
+  'Client Consultation',
+  'Negotiation',
+];
+
+const UPCOMING_URGENCY_OPTIONS: ReadonlyArray<FilterSelectOption> = [
+  { value: 'overdue', label: 'Overdue only' },
+  { value: 'within_48h', label: 'Due within 48 hours' },
+  { value: 'urgent', label: 'Overdue & within 48h' },
+  { value: 'upcoming_later', label: 'Upcoming (3+ days)' },
+];
+
+const AGING_BUCKET_FILTER_OPTIONS: ReadonlyArray<FilterSelectOption> = [
+  { value: 'overdue', label: 'All overdue (1+ days)' },
+  ...AGING_BUCKET_META.map((b) => ({ value: b.key, label: b.label })),
+];
+
+function buildUniqueSortedOptions(values: ReadonlyArray<string | undefined | null>): FilterSelectOption[] {
+  const byKey = new Map<string, string>();
+  for (const raw of values) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '-') continue;
+    const key = trimmed.toLowerCase().replace(/\s+/g, ' ');
+    if (!byKey.has(key)) byKey.set(key, trimmed);
+  }
+  return Array.from(byKey.values())
+    .sort((a, b) => a.localeCompare(b))
+    .map((label) => ({ value: label, label }));
+}
+
+function mergeOrderedOptions(
+  defaults: ReadonlyArray<string>,
+  observed: ReadonlyArray<string | undefined | null>
+): FilterSelectOption[] {
+  const seen = new Set<string>();
+  const result: FilterSelectOption[] = [];
+  for (const label of defaults) {
+    const key = label.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push({ value: label, label });
+  }
+  const extras: string[] = [];
+  for (const raw of observed) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '-') continue;
+    const key = trimmed.toLowerCase().replace(/\s+/g, ' ');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extras.push(trimmed);
+  }
+  extras.sort((a, b) => a.localeCompare(b)).forEach((label) => result.push({ value: label, label }));
+  return result;
+}
+
 export const ReportsView: React.FC<ReportsViewProps> = ({
   matters,
   clients,
@@ -745,6 +879,29 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const [horizonDays, setHorizonDays] = useState<UpcomingHorizonDays>(14);
   const [expandedClientKeys, setExpandedClientKeys] = useState<Record<string, boolean>>({});
   const [wipGrouping, setWipGrouping] = useState<WipGroupingMode>('matter_advocate');
+
+  // Report-specific filters
+  const [billingClient, setBillingClient] = useState<string>('all');
+  const [billingInvoiceStatus, setBillingInvoiceStatus] = useState<string>('all');
+  const [billingPaymentMethod, setBillingPaymentMethod] = useState<string>('all');
+
+  const [agingClient, setAgingClient] = useState<string>('all');
+  const [agingBucket, setAgingBucket] = useState<AgingBucketFilter>('all');
+  const [agingInvoiceStatus, setAgingInvoiceStatus] = useState<string>('all');
+
+  const [matterStatusFilter, setMatterStatusFilter] = useState<string>('all');
+  const [matterPracticeArea, setMatterPracticeArea] = useState<string>('all');
+  const [matterPriority, setMatterPriority] = useState<string>('all');
+  const [matterClient, setMatterClient] = useState<string>('all');
+
+  const [upcomingUrgency, setUpcomingUrgency] = useState<UpcomingUrgencyFilter>('all');
+  const [upcomingType, setUpcomingType] = useState<string>('all');
+  const [upcomingPriority, setUpcomingPriority] = useState<string>('all');
+  const [upcomingClient, setUpcomingClient] = useState<string>('all');
+
+  const [wipMatterKey, setWipMatterKey] = useState<string>('all');
+  const [wipClient, setWipClient] = useState<string>('all');
+  const [wipActivityType, setWipActivityType] = useState<string>('all');
 
   const activeReportDef = useMemo(
     () => REPORT_DEFINITIONS.find((r) => r.id === selectedReport) ?? REPORT_DEFINITIONS[0],
@@ -807,39 +964,112 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [datePreset, customStart, customEnd]
   );
 
-  const billingReport = useMemo(() => {
-    if (!canAccessBilling) return null;
-    return calculateFeesBilledVsCollected({
-      feeNotes: scopedData.feeNotes,
-      payments: scopedData.payments,
-      matters: scopedData.matters,
-      range: resolvedRange,
-      selectedAdvocate,
+  // Option lists for report-specific filters (derived from scoped data + known defaults)
+  const matterStatusOptions = useMemo<FilterSelectOption[]>(() => {
+    const knownExact = new Set(
+      MATTER_STATUS_BASE_OPTIONS.filter((o) => o.value !== MATTER_STATUS_ACTIVE_PREFIX).map((o) =>
+        o.value.toLowerCase().replace(/\s+/g, ' ')
+      )
+    );
+    const extras = new Map<string, string>();
+    scopedData.matters.forEach((m) => {
+      const trimmed = typeof m.status === 'string' ? m.status.trim() : '';
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase().replace(/\s+/g, ' ');
+      if (!knownExact.has(key) && !extras.has(key)) {
+        extras.set(key, trimmed);
+      }
     });
-  }, [canAccessBilling, scopedData, resolvedRange, selectedAdvocate]);
+    const extraOptions = Array.from(extras.values())
+      .sort((a, b) => a.localeCompare(b))
+      .map((label) => ({ value: label, label }));
+    return [...MATTER_STATUS_BASE_OPTIONS, ...extraOptions];
+  }, [scopedData.matters]);
 
-  const agingReport = useMemo(() => {
-    if (!canAccessBilling) return null;
-    return calculateAgedReceivables({
-      feeNotes: scopedData.feeNotes,
-      matters: scopedData.matters,
-      range: resolvedRange,
-      selectedAdvocate,
-    });
-  }, [canAccessBilling, scopedData, resolvedRange, selectedAdvocate]);
-
-  const matterOverviewReport = useMemo(
-    () =>
-      calculateMatterStatusOverview({
-        matters: scopedData.matters,
-        clients: scopedData.clients,
-        range: resolvedRange,
-        selectedAdvocate,
-      }),
-    [scopedData, resolvedRange, selectedAdvocate]
+  const practiceAreaOptions = useMemo(
+    () => buildUniqueSortedOptions(scopedData.matters.map((m) => m.practiceArea)),
+    [scopedData.matters]
   );
 
-  const upcomingReport = useMemo(
+  const matterPriorityOptions = useMemo(
+    () => mergeOrderedOptions(MATTER_PRIORITY_DEFAULTS, scopedData.matters.map((m) => m.priority)),
+    [scopedData.matters]
+  );
+
+  const matterClientOptions = useMemo(
+    () =>
+      buildUniqueSortedOptions([
+        ...scopedData.clients.map((c) => c.name),
+        ...scopedData.matters.map((m) => m.clientName),
+      ]),
+    [scopedData.clients, scopedData.matters]
+  );
+
+  const billingClientOptions = useMemo(
+    () =>
+      buildUniqueSortedOptions([
+        ...scopedData.feeNotes.map((fn) => fn.clientName),
+        ...scopedData.payments.map((p) => p.clientName),
+        ...scopedData.clients.map((c) => c.name),
+      ]),
+    [scopedData.feeNotes, scopedData.payments, scopedData.clients]
+  );
+
+  const billingInvoiceStatusOptions = useMemo(
+    () =>
+      mergeOrderedOptions(
+        INVOICE_STATUS_DEFAULTS,
+        scopedData.feeNotes
+          .map((fn) => fn.status)
+          .filter((s) => {
+            const k = String(s || '').trim().toLowerCase();
+            return k !== 'cancelled' && k !== 'canceled' && k !== 'void' && k !== 'voided';
+          })
+      ),
+    [scopedData.feeNotes]
+  );
+
+  const paymentMethodOptions = useMemo(
+    () =>
+      mergeOrderedOptions(
+        PAYMENT_METHOD_DEFAULTS,
+        scopedData.payments.map(
+          (p) => p.paymentMethod ?? ((p as unknown as Record<string, string | undefined>).payment_method)
+        )
+      ),
+    [scopedData.payments]
+  );
+
+  const agingClientOptions = useMemo(
+    () =>
+      buildUniqueSortedOptions([
+        ...scopedData.feeNotes.map((fn) => fn.clientName),
+        ...scopedData.clients.map((c) => c.name),
+      ]),
+    [scopedData.feeNotes, scopedData.clients]
+  );
+
+  const agingInvoiceStatusOptions = useMemo(
+    () =>
+      mergeOrderedOptions(
+        OPEN_INVOICE_STATUS_DEFAULTS,
+        scopedData.feeNotes
+          .map((fn) => fn.status)
+          .filter((s) => {
+            const k = String(s || '').trim().toLowerCase();
+            return (
+              k !== 'paid' &&
+              k !== 'cancelled' &&
+              k !== 'canceled' &&
+              k !== 'void' &&
+              k !== 'voided'
+            );
+          })
+      ),
+    [scopedData.feeNotes]
+  );
+
+  const upcomingBaseReport = useMemo(
     () =>
       calculateUpcomingCourtDates({
         matters: scopedData.matters,
@@ -851,7 +1081,25 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [scopedData, horizonDays, selectedAdvocate]
   );
 
-  const wipReport = useMemo(() => {
+  const upcomingTypeOptions = useMemo(
+    () =>
+      buildUniqueSortedOptions([
+        ...upcomingBaseReport.rows.map((r) => r.type),
+        ...scopedData.deadlines.map((d) => d.category),
+      ]),
+    [upcomingBaseReport.rows, scopedData.deadlines]
+  );
+
+  const upcomingPriorityOptions = useMemo(
+    () =>
+      mergeOrderedOptions(UPCOMING_PRIORITY_DEFAULTS, [
+        ...upcomingBaseReport.rows.map((r) => r.priority),
+        ...scopedData.deadlines.map((d) => d.priority),
+      ]),
+    [upcomingBaseReport.rows, scopedData.deadlines]
+  );
+
+  const wipBaseReport = useMemo(() => {
     if (!canAccessBilling) return null;
     return calculateUnbilledTimeWip({
       timeEntries: scopedData.timeEntries,
@@ -860,6 +1108,148 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       selectedAdvocate,
     });
   }, [canAccessBilling, scopedData, resolvedRange, selectedAdvocate]);
+
+  const wipMatterOptions = useMemo<FilterSelectOption[]>(() => {
+    if (!wipBaseReport) return [];
+    return [...wipBaseReport.byMatter]
+      .sort((a, b) => a.matterTitle.localeCompare(b.matterTitle))
+      .map((m) => ({
+        value: m.matterKey,
+        label: m.matterRef !== '-' ? `${m.matterRef} - ${m.matterTitle}` : m.matterTitle,
+      }));
+  }, [wipBaseReport]);
+
+  const wipActivityOptions = useMemo(
+    () =>
+      mergeOrderedOptions(
+        ACTIVITY_TYPE_DEFAULTS,
+        scopedData.timeEntries.map(
+          (te) => te.activityType ?? ((te as unknown as Record<string, string | undefined>).activity_type)
+        )
+      ),
+    [scopedData.timeEntries]
+  );
+
+  const billingReport = useMemo(() => {
+    if (!canAccessBilling) return null;
+    return calculateFeesBilledVsCollected({
+      feeNotes: scopedData.feeNotes,
+      payments: scopedData.payments,
+      matters: scopedData.matters,
+      range: resolvedRange,
+      selectedAdvocate,
+      filters: {
+        clientName: billingClient,
+        invoiceStatus: billingInvoiceStatus,
+        paymentMethod: billingPaymentMethod,
+      },
+    });
+  }, [
+    canAccessBilling,
+    scopedData,
+    resolvedRange,
+    selectedAdvocate,
+    billingClient,
+    billingInvoiceStatus,
+    billingPaymentMethod,
+  ]);
+
+  const agingReport = useMemo(() => {
+    if (!canAccessBilling) return null;
+    return calculateAgedReceivables({
+      feeNotes: scopedData.feeNotes,
+      matters: scopedData.matters,
+      range: resolvedRange,
+      selectedAdvocate,
+      filters: {
+        clientName: agingClient,
+        bucket: agingBucket,
+        invoiceStatus: agingInvoiceStatus,
+      },
+    });
+  }, [
+    canAccessBilling,
+    scopedData,
+    resolvedRange,
+    selectedAdvocate,
+    agingClient,
+    agingBucket,
+    agingInvoiceStatus,
+  ]);
+
+  const matterOverviewReport = useMemo(
+    () =>
+      calculateMatterStatusOverview({
+        matters: scopedData.matters,
+        clients: scopedData.clients,
+        range: resolvedRange,
+        selectedAdvocate,
+        filters: {
+          status: matterStatusFilter,
+          practiceArea: matterPracticeArea,
+          priority: matterPriority,
+          clientName: matterClient,
+        },
+      }),
+    [
+      scopedData,
+      resolvedRange,
+      selectedAdvocate,
+      matterStatusFilter,
+      matterPracticeArea,
+      matterPriority,
+      matterClient,
+    ]
+  );
+
+  const upcomingReport = useMemo(
+    () =>
+      calculateUpcomingCourtDates({
+        matters: scopedData.matters,
+        deadlines: scopedData.deadlines,
+        clients: scopedData.clients,
+        horizonDays,
+        selectedAdvocate,
+        filters: {
+          urgency: upcomingUrgency,
+          eventType: upcomingType,
+          priority: upcomingPriority,
+          clientName: upcomingClient,
+        },
+      }),
+    [
+      scopedData,
+      horizonDays,
+      selectedAdvocate,
+      upcomingUrgency,
+      upcomingType,
+      upcomingPriority,
+      upcomingClient,
+    ]
+  );
+
+  const wipReport = useMemo(() => {
+    if (!canAccessBilling) return null;
+    return calculateUnbilledTimeWip({
+      timeEntries: scopedData.timeEntries,
+      matters: scopedData.matters,
+      range: resolvedRange,
+      selectedAdvocate,
+      filters: {
+        matterKey: wipMatterKey,
+        clientName: wipClient,
+        activityType: wipActivityType,
+      },
+    });
+  }, [
+    canAccessBilling,
+    scopedData,
+    resolvedRange,
+    selectedAdvocate,
+    wipMatterKey,
+    wipClient,
+    wipActivityType,
+  ]);
 
   const activeHasData = useMemo(() => {
     if (isSelectedReportLocked) return false;
@@ -885,11 +1275,80 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     wipReport,
   ]);
 
-  const hasNonDefaultFilters = datePreset !== 'this_year' || selectedAdvocateId !== 'all';
+  const activeReportFilterCount = useMemo(() => {
+    const count = (vals: string[]) => vals.filter((v) => v !== 'all').length;
+    switch (selectedReport) {
+      case 'fees_billed_vs_collected':
+        return count([billingClient, billingInvoiceStatus, billingPaymentMethod]);
+      case 'aged_receivables':
+        return count([agingClient, agingBucket, agingInvoiceStatus]);
+      case 'matter_status_overview':
+        return count([matterStatusFilter, matterPracticeArea, matterPriority, matterClient]);
+      case 'upcoming_court_dates':
+        return count([upcomingUrgency, upcomingType, upcomingPriority, upcomingClient]);
+      case 'unbilled_time_wip':
+        return count([wipMatterKey, wipClient, wipActivityType]);
+    }
+  }, [
+    selectedReport,
+    billingClient,
+    billingInvoiceStatus,
+    billingPaymentMethod,
+    agingClient,
+    agingBucket,
+    agingInvoiceStatus,
+    matterStatusFilter,
+    matterPracticeArea,
+    matterPriority,
+    matterClient,
+    upcomingUrgency,
+    upcomingType,
+    upcomingPriority,
+    upcomingClient,
+    wipMatterKey,
+    wipClient,
+    wipActivityType,
+  ]);
+
+  const hasNonDefaultFilters =
+    datePreset !== 'this_year' || selectedAdvocateId !== 'all' || activeReportFilterCount > 0;
+
+  const handleClearReportFilters = () => {
+    switch (selectedReport) {
+      case 'fees_billed_vs_collected':
+        setBillingClient('all');
+        setBillingInvoiceStatus('all');
+        setBillingPaymentMethod('all');
+        break;
+      case 'aged_receivables':
+        setAgingClient('all');
+        setAgingBucket('all');
+        setAgingInvoiceStatus('all');
+        break;
+      case 'matter_status_overview':
+        setMatterStatusFilter('all');
+        setMatterPracticeArea('all');
+        setMatterPriority('all');
+        setMatterClient('all');
+        break;
+      case 'upcoming_court_dates':
+        setUpcomingUrgency('all');
+        setUpcomingType('all');
+        setUpcomingPriority('all');
+        setUpcomingClient('all');
+        break;
+      case 'unbilled_time_wip':
+        setWipMatterKey('all');
+        setWipClient('all');
+        setWipActivityType('all');
+        break;
+    }
+  };
 
   const handleResetFilters = () => {
     setDatePreset('this_year');
     setSelectedAdvocateId('all');
+    handleClearReportFilters();
     if (selectedReport === 'upcoming_court_dates') {
       setHorizonDays(30);
     }
@@ -916,7 +1375,48 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const buildCurrentExportDataset = (): ExportDataset | null => {
     if (isSelectedReportLocked || !activeHasData) return null;
-    const advocateLabel = selectedAdvocate ? selectedAdvocate.name : 'All Advocates';
+    const scopeParts: string[] = [selectedAdvocate ? selectedAdvocate.name : 'All Advocates'];
+    if (selectedReport === 'fees_billed_vs_collected') {
+      if (billingClient !== 'all') scopeParts.push(`Client: ${billingClient}`);
+      if (billingInvoiceStatus !== 'all') scopeParts.push(`Status: ${billingInvoiceStatus}`);
+      if (billingPaymentMethod !== 'all') scopeParts.push(`Method: ${billingPaymentMethod}`);
+    } else if (selectedReport === 'aged_receivables') {
+      if (agingClient !== 'all') scopeParts.push(`Client: ${agingClient}`);
+      if (agingBucket !== 'all') {
+        const label =
+          AGING_BUCKET_FILTER_OPTIONS.find((o) => o.value === agingBucket)?.label ?? agingBucket;
+        scopeParts.push(`Bucket: ${label}`);
+      }
+      if (agingInvoiceStatus !== 'all') scopeParts.push(`Status: ${agingInvoiceStatus}`);
+    } else if (selectedReport === 'matter_status_overview') {
+      if (matterStatusFilter !== 'all') {
+        const label =
+          matterStatusOptions.find((o) => o.value === matterStatusFilter)?.label ??
+          matterStatusFilter;
+        scopeParts.push(`Status: ${label}`);
+      }
+      if (matterPracticeArea !== 'all') scopeParts.push(`Area: ${matterPracticeArea}`);
+      if (matterPriority !== 'all') scopeParts.push(`Priority: ${matterPriority}`);
+      if (matterClient !== 'all') scopeParts.push(`Client: ${matterClient}`);
+    } else if (selectedReport === 'upcoming_court_dates') {
+      if (upcomingUrgency !== 'all') {
+        const label =
+          UPCOMING_URGENCY_OPTIONS.find((o) => o.value === upcomingUrgency)?.label ??
+          upcomingUrgency;
+        scopeParts.push(`Urgency: ${label}`);
+      }
+      if (upcomingType !== 'all') scopeParts.push(`Type: ${upcomingType}`);
+      if (upcomingPriority !== 'all') scopeParts.push(`Priority: ${upcomingPriority}`);
+      if (upcomingClient !== 'all') scopeParts.push(`Client: ${upcomingClient}`);
+    } else if (selectedReport === 'unbilled_time_wip') {
+      if (wipMatterKey !== 'all') {
+        const label = wipMatterOptions.find((o) => o.value === wipMatterKey)?.label ?? wipMatterKey;
+        scopeParts.push(`Matter: ${label}`);
+      }
+      if (wipClient !== 'all') scopeParts.push(`Client: ${wipClient}`);
+      if (wipActivityType !== 'all') scopeParts.push(`Activity: ${wipActivityType}`);
+    }
+    const advocateLabel = scopeParts.join(' | ');
 
     switch (selectedReport) {
       case 'fees_billed_vs_collected': {
@@ -1453,6 +1953,183 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* Report-Specific Filters */}
+            {!isSelectedReportLocked && (
+              <div className="flex flex-wrap items-end gap-3 border-t border-slate-100 pt-3.5">
+                {selectedReport === 'matter_status_overview' && (
+                  <>
+                    <FilterSelect
+                      id="filter-matter-status"
+                      label="Status"
+                      value={matterStatusFilter}
+                      onChange={setMatterStatusFilter}
+                      options={matterStatusOptions}
+                      allLabel="All Statuses"
+                    />
+                    <FilterSelect
+                      id="filter-matter-practice-area"
+                      label="Practice Area"
+                      value={matterPracticeArea}
+                      onChange={setMatterPracticeArea}
+                      options={practiceAreaOptions}
+                      allLabel="All Practice Areas"
+                    />
+                    <FilterSelect
+                      id="filter-matter-priority"
+                      label="Priority"
+                      value={matterPriority}
+                      onChange={setMatterPriority}
+                      options={matterPriorityOptions}
+                      allLabel="All Priorities"
+                    />
+                    <FilterSelect
+                      id="filter-matter-client"
+                      label="Client"
+                      value={matterClient}
+                      onChange={setMatterClient}
+                      options={matterClientOptions}
+                      allLabel="All Clients"
+                    />
+                  </>
+                )}
+
+                {selectedReport === 'fees_billed_vs_collected' && (
+                  <>
+                    <FilterSelect
+                      id="filter-billing-client"
+                      label="Client"
+                      value={billingClient}
+                      onChange={setBillingClient}
+                      options={billingClientOptions}
+                      allLabel="All Clients"
+                    />
+                    <FilterSelect
+                      id="filter-billing-invoice-status"
+                      label="Invoice Status"
+                      value={billingInvoiceStatus}
+                      onChange={setBillingInvoiceStatus}
+                      options={billingInvoiceStatusOptions}
+                      allLabel="All Statuses"
+                    />
+                    <FilterSelect
+                      id="filter-billing-payment-method"
+                      label="Payment Method"
+                      value={billingPaymentMethod}
+                      onChange={setBillingPaymentMethod}
+                      options={paymentMethodOptions}
+                      allLabel="All Methods"
+                    />
+                  </>
+                )}
+
+                {selectedReport === 'aged_receivables' && (
+                  <>
+                    <FilterSelect
+                      id="filter-aging-client"
+                      label="Client"
+                      value={agingClient}
+                      onChange={setAgingClient}
+                      options={agingClientOptions}
+                      allLabel="All Clients"
+                    />
+                    <FilterSelect
+                      id="filter-aging-bucket"
+                      label="Aging Bucket"
+                      value={agingBucket}
+                      onChange={(val) => setAgingBucket(val as AgingBucketFilter)}
+                      options={AGING_BUCKET_FILTER_OPTIONS}
+                      allLabel="All Buckets"
+                    />
+                    <FilterSelect
+                      id="filter-aging-invoice-status"
+                      label="Invoice Status"
+                      value={agingInvoiceStatus}
+                      onChange={setAgingInvoiceStatus}
+                      options={agingInvoiceStatusOptions}
+                      allLabel="All Open Statuses"
+                    />
+                  </>
+                )}
+
+                {selectedReport === 'upcoming_court_dates' && (
+                  <>
+                    <FilterSelect
+                      id="filter-upcoming-urgency"
+                      label="Urgency"
+                      value={upcomingUrgency}
+                      onChange={(val) => setUpcomingUrgency(val as UpcomingUrgencyFilter)}
+                      options={UPCOMING_URGENCY_OPTIONS}
+                      allLabel="All Items"
+                    />
+                    <FilterSelect
+                      id="filter-upcoming-type"
+                      label="Type"
+                      value={upcomingType}
+                      onChange={setUpcomingType}
+                      options={upcomingTypeOptions}
+                      allLabel="All Types"
+                    />
+                    <FilterSelect
+                      id="filter-upcoming-priority"
+                      label="Priority"
+                      value={upcomingPriority}
+                      onChange={setUpcomingPriority}
+                      options={upcomingPriorityOptions}
+                      allLabel="All Priorities"
+                    />
+                    <FilterSelect
+                      id="filter-upcoming-client"
+                      label="Client"
+                      value={upcomingClient}
+                      onChange={setUpcomingClient}
+                      options={matterClientOptions}
+                      allLabel="All Clients"
+                    />
+                  </>
+                )}
+
+                {selectedReport === 'unbilled_time_wip' && (
+                  <>
+                    <FilterSelect
+                      id="filter-wip-matter"
+                      label="Matter"
+                      value={wipMatterKey}
+                      onChange={setWipMatterKey}
+                      options={wipMatterOptions}
+                      allLabel="All Matters"
+                    />
+                    <FilterSelect
+                      id="filter-wip-client"
+                      label="Client"
+                      value={wipClient}
+                      onChange={setWipClient}
+                      options={matterClientOptions}
+                      allLabel="All Clients"
+                    />
+                    <FilterSelect
+                      id="filter-wip-activity"
+                      label="Activity Type"
+                      value={wipActivityType}
+                      onChange={setWipActivityType}
+                      options={wipActivityOptions}
+                      allLabel="All Activities"
+                    />
+                  </>
+                )}
+
+                {activeReportFilterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearReportFilters}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Clear filters ({activeReportFilterCount})
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -2356,7 +3033,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     icon={CalendarClock}
                     title="No upcoming court dates or deadlines"
                     description={`There are no overdue items or scheduled dates within the next ${horizonDays} days${selectedAdvocate ? ` for ${selectedAdvocate.name}` : ''}.`}
-                    canReset={horizonDays !== 30 || selectedAdvocateId !== 'all'}
+                    canReset={
+                      horizonDays !== 30 ||
+                      selectedAdvocateId !== 'all' ||
+                      activeReportFilterCount > 0
+                    }
                     onReset={handleResetFilters}
                   />
                 )
